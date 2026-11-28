@@ -291,6 +291,9 @@ public class TangJiaqi extends PathfinderMob implements OwnableEntity {
             disappear(level, "主人已经死亡");
             return;
         }
+        // 怨灵管制提到链路检查之前：链路收场的收尾窗口（兜底清场那几秒）也照管，
+        // 不能让鬼趁唐嘉琦还在场时钻空子（1.4.2 之前这段窗口不设防）
+        GhostGuard.watchForTang(level, this);
         // 链路没了：兜底清场（正常由 BrainrotCycle.end 调 clear）
         if (!BrainrotCycle.isRunning(owner)) {
             stopBeams(level);
@@ -303,8 +306,6 @@ public class TangJiaqi extends PathfinderMob implements OwnableEntity {
         }
         this.orphanTicks = 0;
 
-        // 怨灵管制：光束段把鬼按在光束下（收手时尾杀），平时贴太近直接移除
-        GhostGuard.watchForTang(level, this);
         this.tickBeams(level, owner);
         // 光柱段里站着放光柱，不乱跑；其余时候跟着主人 / 往敌人那边靠
         if (this.beaming) {

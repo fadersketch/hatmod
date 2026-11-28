@@ -21,7 +21,7 @@ public abstract class GhostMusicHideMixin {
                     + "Lnet/minecraft/client/player/LocalPlayer;)"
                     + "Lcn/blockforge/generated/mod3bd0b4a0/KitsuneGhostEntity;",
             at = @At("HEAD"), cancellable = true, expect = 0, require = 0, remap = false)
-    private void hatmod$hideGhostFromMusic(CallbackInfoReturnable<Object> cir) {
+    private static void hatmod$hideGhostFromMusic(CallbackInfoReturnable<Object> cir) {
         if (com.hatmod.client.GhostWarden.isSuppressing()) {
             cir.setReturnValue(null);
         }

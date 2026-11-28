@@ -422,6 +422,9 @@ public class TangJiaqiWhite extends PathfinderMob implements OwnableEntity {
             tickBlink(level);
             return;
         }
+        // 怨灵管制：白唐在场就管（野生 / 认主都算），贴太近直接移除（见 GhostGuard）。
+        // 1.4.2 之前白唐整条值班链没接，怨灵飘到脸上都没人清
+        GhostGuard.watchForTang(level, this);
         // 刷怪蛋放出来的野生个体：不认主，自己跑白帽的循环
         if (this.wild) {
             tickWild(level);
@@ -617,6 +620,8 @@ public class TangJiaqiWhite extends PathfinderMob implements OwnableEntity {
         this.entityData.set(DATA_BEAMING, false);
         if (this.level() instanceof ServerLevel level) {
             HatNetwork.sendBeamTarget(this, false, new int[0], 0);
+            // 尾杀：收手那一刻，光束扫过的怨灵一并清除（与黑唐同款，见 GhostGuard）
+            GhostGuard.beamFinisher(level, this);
         }
     }
 

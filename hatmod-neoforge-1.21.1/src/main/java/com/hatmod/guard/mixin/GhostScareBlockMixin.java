@@ -18,7 +18,7 @@ public abstract class GhostScareBlockMixin {
 
     @Inject(method = "trigger()V", at = @At("HEAD"), cancellable = true,
             expect = 0, require = 0, remap = false)
-    private void hatmod$blockGhostScare(CallbackInfo ci) {
+    private static void hatmod$blockGhostScare(CallbackInfo ci) {
         if (com.hatmod.client.GhostWarden.isSuppressing()) {
             ci.cancel();
         }

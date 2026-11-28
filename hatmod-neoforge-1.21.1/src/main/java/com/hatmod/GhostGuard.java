@@ -5,6 +5,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 
 import net.minecraft.world.entity.player.Player;
@@ -62,11 +63,25 @@ final class GhostGuard {
     private static final double TANG_BEAM_RANGE = 48.0D;
 
     /**
-     * 唐嘉琦值班：光束段把范围内的鬼都按在光束下动弹不得（临时按住，每刻续），
-     * 收手那一刻由 {@link #beamFinisher} 一并清除；平时贴太近直接移除，抢在鬼图之前。
+     * 唐嘉琦值班（黑唐，脑蚀链路在场）：光束段把范围内的鬼都按在光束下动弹不得
+     * （临时按住，每刻续），收手那一刻由 {@link #beamFinisher} 一并清除；
+     * 平时贴太近直接移除，抢在鬼图之前。
      */
     static void watchForTang(ServerLevel level, TangJiaqi tang) {
-        if (tang.isBeaming()) {
+        watchTangEntity(level, tang, tang.isBeaming());
+    }
+
+    /**
+     * 唐嘉琦值班（白唐）：刷怪蛋放出来的野生个体、认主的个体都算 ——
+     * 她在场鬼就得散（1.4.2 之前白唐整条值班链没接，怨灵贴脸放行后没人管）。
+     */
+    static void watchForTang(ServerLevel level, TangJiaqiWhite tang) {
+        watchTangEntity(level, tang, tang.isBeaming());
+    }
+
+    /** 共用值班逻辑：只认「在不在放光柱」和「离唐嘉琦多近」。 */
+    private static void watchTangEntity(ServerLevel level, Entity tang, boolean beaming) {
+        if (beaming) {
             List<LivingEntity> held = level.getEntitiesOfClass(LivingEntity.class,
                     tang.getBoundingBox().inflate(TANG_BEAM_RANGE), HatAbilities::isGhostMob);
             for (LivingEntity ghost : held) {
@@ -90,8 +105,9 @@ final class GhostGuard {
      * 尾杀：光束收手的那一刻，把光束扫过的怨灵一并清除。
      *
      * <p>演出比平时的就地消散大一档：魂魄炸开 + 一声 sonic boom —— 光柱收尾的最后一响。
+     * 黑唐、白唐共用（1.4.2 起白唐收光柱也尾杀）。
      */
-    static void beamFinisher(ServerLevel level, TangJiaqi tang) {
+    static void beamFinisher(ServerLevel level, Entity tang) {
         List<LivingEntity> ghosts = level.getEntitiesOfClass(LivingEntity.class,
                 tang.getBoundingBox().inflate(TANG_BEAM_RANGE), HatAbilities::isGhostMob);
         for (LivingEntity ghost : ghosts) {
