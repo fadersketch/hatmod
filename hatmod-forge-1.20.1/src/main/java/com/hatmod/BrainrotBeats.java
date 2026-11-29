@@ -1,7 +1,9 @@
 package com.hatmod;
 
 /**
- * 「脑蚀」这一首曲子的**真实拍点表**。
+ * 「脑蚀」東京真中 / 重音テト《ブレインロット (Brain rot)》—— 拍点 / 谱面数据表。
+ *
+ * 由 {@code scores/gen_score.py} 从 {@code scores/brainrot.json} 生成：**手改会被下一次生成覆盖**，要改数据去 json。
  *
  * <p>数据是从 {@code music_brainrot.ogg} 里直接分析出来的：起音检测（spectral flux）+
  * 自相关估速 + 网格拟合，再让每一拍吸附到最近的鼓点上。结论是全曲 **135.5 BPM**、
@@ -92,11 +94,11 @@ public final class BrainrotBeats {
      */
     public static final int SCORE_TO = main(1999);
 
-    /** 光束阶段：28.5–57 秒、71–100 秒（和 {@code BrainrotCycle.FIRE_START} 那几个数对齐）。 */
-    private static final int BEAM_START = main(574);
-    private static final int BEAM_END = main(1140);
-    private static final int BEAM2_START = main(1420);
-    private static final int BEAM2_END = main(2000);
+    /** 光束阶段区间（绝对刻，{start, end}）：和 {@code BrainrotCycle.FIRE_START} 那几个数对齐。 */
+    private static final int[][] BEAMS = {
+            {main(574), main(1140)},
+            {main(1420), main(2000)},
+    };
 
     /** 最后一段黑暗从这一该开始（100 秒）：从这里起不再放键，判定条慢慢淡出。 */
     public static final int FINAL_DARK = main(2000);
@@ -448,8 +450,12 @@ public final class BrainrotBeats {
 
     /** 这一刻是不是落在光束阶段（给 HUD 换配色用）。 */
     public static boolean inBeam(int tick) {
-        return (tick >= BEAM_START && tick < BEAM_END)
-                || (tick >= BEAM2_START && tick < BEAM2_END);
+        for (int[] beam : BEAMS) {
+            if (tick >= beam[0] && tick < beam[1]) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 光束段的进出各留多少刻做渐变，别让整条谱面「啪」地弹一下。 */
@@ -467,8 +473,11 @@ public final class BrainrotBeats {
 
     /** 0 = 不在光束段，1 = 完整光束段，中间是进出渐变。 */
     public static float beamBlend(int age) {
-        return Math.max(edgeBlend(age, BEAM_START, BEAM_END),
-                edgeBlend(age, BEAM2_START, BEAM2_END));
+        float blend = 0.0F;
+        for (int[] beam : BEAMS) {
+            blend = Math.max(blend, edgeBlend(age, beam[0], beam[1]));
+        }
+        return blend;
     }
 
     private static float edgeBlend(int age, int start, int end) {
@@ -486,7 +495,7 @@ public final class BrainrotBeats {
 
     /** 这一拍是不是「NOPE / too / late」那六个口头拍本身（HUD 把它们画成纯白键）。 */
     public static boolean isSpeechKey(int tick) {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < SPEECH_WORDS.length; i++) {
             if (tick == NO_TOO_LATE_FIRST + i * SPEECH_STEP
                     || tick == NO_TOO_LATE_SECOND + i * SPEECH_STEP) {
                 return true;
@@ -497,7 +506,7 @@ public final class BrainrotBeats {
 
     /** 这一拍是三连里的第几个（0 / 1 / 2）；不是口头拍返回 -1。 */
     public static int speechIndex(int tick) {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < SPEECH_WORDS.length; i++) {
             if (tick == NO_TOO_LATE_FIRST + i * SPEECH_STEP
                     || tick == NO_TOO_LATE_SECOND + i * SPEECH_STEP) {
                 return i;
@@ -508,12 +517,12 @@ public final class BrainrotBeats {
 
     /** 这一拍是六个口白键里的第几个（0–5，按时间顺序）；不是就返回 -1。 */
     public static int speechBit(int tick) {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < SPEECH_WORDS.length; i++) {
             if (tick == NO_TOO_LATE_FIRST + i * SPEECH_STEP) {
                 return i;
             }
             if (tick == NO_TOO_LATE_SECOND + i * SPEECH_STEP) {
-                return 3 + i;
+                return SPEECH_WORDS.length + i;
             }
         }
         return -1;
@@ -530,15 +539,15 @@ public final class BrainrotBeats {
      * @param grace 判定窗（刻）
      */
     public static int earliestUnhitSpeech(int age, int mask, int grace) {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < SPEECH_WORDS.length; i++) {
             int tick = NO_TOO_LATE_FIRST + i * SPEECH_STEP;
             if ((mask & (1 << i)) == 0 && Math.abs(tick - age) <= grace) {
                 return tick;
             }
         }
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < SPEECH_WORDS.length; i++) {
             int tick = NO_TOO_LATE_SECOND + i * SPEECH_STEP;
-            if ((mask & (1 << (3 + i))) == 0 && Math.abs(tick - age) <= grace) {
+            if ((mask & (1 << (SPEECH_WORDS.length + i))) == 0 && Math.abs(tick - age) <= grace) {
                 return tick;
             }
         }

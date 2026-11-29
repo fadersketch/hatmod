@@ -3,6 +3,8 @@ package com.hatmod;
 /**
  * 「脑蚀」的歌词表：東京真中 / 重音テト《ブレインロット (Brain rot)》。
  *
+ * 由 {@code scores/gen_score.py} 从 {@code scores/brainrot.json} 生成：**手改会被下一次生成覆盖**，要改数据去 json。
+ *
  * <p>表里存的是**网易云 LRC 的原始时间戳 × 20**（一刻都不改），播放时统一减掉
  * {@link #LRC_OFFSET_TICKS} —— 也就是「这版音频是从原曲第几秒剪进去的」。
  * 想整体挪只改那一个数，不要动下面的时间戳。

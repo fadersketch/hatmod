@@ -1,0 +1,147 @@
+package com.hatmod;
+
+/**
+ * @@TITLE@@
+ *
+ * 由 {@code scores/gen_score.py} 从 {@code scores/@@SCORE_ID@@.json} 生成：**手改会被下一次生成覆盖**，要改数据去 json。
+ *
+ * <p>表里存的是**网易云 LRC 的原始时间戳 × 20**（一刻都不改），播放时统一减掉
+ * {@link #LRC_OFFSET_TICKS} —— 也就是「这版音频是从原曲第几秒剪进去的」。
+ * 想整体挪只改那一个数，不要动下面的时间戳。
+ *
+ * <p><b>没有「Nope, too late」这两句</b>：那两个位置是三个白键，按中之后由判定字把
+ * Nope / too / late 打在判定条上方，所以歌词表里不再重复。
+ *
+ * <p>（旧版）偏移 21.358 秒是**实测**的：拿 {@code music_brainrot.ogg} 里 9 个 6 秒片段，
+ * 逐段在原曲（122.888s）上用对数梅尔谱余弦相似度滑动比对，9 段各自解出的偏移落在
+ * 21.352~21.361 秒（极差 9 毫秒，相似度最高 0.93）——是整段刚性平移，没有变速，
+ * 也就是「原曲从第 21.358 秒剪进来」。早先按两个「Nope, too late」锚定出来的 20.4 秒
+ * 偏早了 0.96 秒，那正是「字幕比动作慢半拍」的来源。
+ *
+ * <p>歌词**不吸附拍点**：要跟的是人声，不是鼓点。逐字的起唱时刻见 {@link #CUE}
+     * （QQ 音乐 QRC 的真人声时间）。
+ */
+public final class BrainrotLyrics {
+
+    /** 一句歌词：从音乐的第 {@code tick} 刻开始唱。 */
+    public record Line(int tick, String text) {
+    }
+
+    /**
+     * 这版音频从原曲第几刻剪进来：**0** —— 现在放的就是整条原曲（122.89 秒），
+     * 前奏那 21.36 秒（三句词 + 鼓）也回来了。
+     *
+     * <p>留着这个旋钮是为了以后想再剪一段时只改一个数：逐字时间表 {@link #CUE} 存的是
+     * 相对本行的偏移，会跟着一起挪。
+     */
+    private static final int LRC_OFFSET_TICKS = @@LRC_OFFSET_TICKS@@;
+
+    /** LRC 原始时间戳（刻），未减偏移。 */
+    private static final Line[] RAW = {
+@@RAW_LINES@@
+    };
+
+    private static final Line[] LINES = shift(RAW);
+
+    /** 逐字时间表的偏置：存进来的是「相对本行起点的刻数 + 这个数」，负数也好打包。 */
+    public static final int CUE_BIAS = @@CUE_BIAS@@;
+
+    /**
+     * 逐字起唱时刻，一行一个数组：{@code ((相对本行的刻数 + CUE_BIAS) << 8) | 时长刻}。
+     *
+     * <p>来源是 QQ 音乐的 **QRC**（逐字真人声时间，不是按拍估的）——「い」拖两秒、
+     * 「溺」占 0.9 秒这种长音，扫字跟着嗓子走而不是跟着鼓走。QRC 原曲时间换算成本行
+     * 起点只差几个刻，因此存相对值：{@link #LRC_OFFSET_TICKS} 一动，整首歌一起挪，
+     * 不用重新生成这张表。QRC 里没写的整词（「Brain」）按前面那个字的空隙铺开。
+     * 标点、空格只占位，不拉长扫字边界。
+     *
+     * <p>数组长度和 {@link #textAt(int)} 的字符数一一对应，改歌词就要重新生成。
+     * 这张表由脚本产出（{@code _gen_qrc_cue.py}），别手改。
+     */
+    private static final int[][] CUE = {
+@@CUE@@
+    };
+
+    private static Line[] shift(Line[] source) {
+        Line[] out = new Line[source.length];
+        for (int i = 0; i < source.length; i++) {
+            out[i] = new Line(source[i].tick() - LRC_OFFSET_TICKS, source[i].text());
+        }
+        return out;
+    }
+
+    /**
+     * 这一句最多挂多久（刻）。间奏里人声停了、下一句还早，歌词不能一直亮在屏幕上；
+     * 4.5 秒也刚好让「拔け出せない」在 NOPE 弹出之前收掉，不会两行叠在一起。
+     */
+    private static final int MAX_LINE_TICKS = @@MAX_LINE_TICKS@@;
+
+    private BrainrotLyrics() {
+    }
+
+    public static int count() {
+        return LINES.length;
+    }
+
+    public static int tickAt(int index) {
+        return LINES[index].tick();
+    }
+
+    public static String textAt(int index) {
+        return LINES[index].text();
+    }
+
+    /**
+     * 这一句每个字的起唱时刻与时长（打包值 {@code ((偏移 + CUE_BIAS) << 8) | 时长刻}），
+     * 见 {@link #CUE}；起唱刻 = 本行 {@link #tickAt(int)} + 偏移。
+     */
+    public static int[] cue(int index) {
+        return CUE[index];
+    }
+
+    /**
+     * 这一句显示到哪一刻为止：下一句的起点，最多 4.5 秒；最后一句按 3 秒算。
+     *
+     * <p>但不能早于**最后一个字唱完**——「抜け出せない」的「い」要拖将近两秒，
+     * 按 90 刻一刀切会在长音中间把整行收掉（扫字忽然停在一半）。
+     */
+    public static int endTick(int index) {
+        int start = LINES[index].tick();
+        int natural = index + 1 < LINES.length ? LINES[index + 1].tick() : start + 60;
+        int cueEnd = start;
+        for (int packed : CUE[index]) {
+            int from = start + (packed >>> 8) - CUE_BIAS;
+            cueEnd = Math.max(cueEnd, from + Math.max(1, packed & 0xFF));
+        }
+        return Math.max(Math.min(natural, start + MAX_LINE_TICKS), cueEnd);
+    }
+
+    /**
+     * 起点早于 {@code tick} 的最后一句（没有就 -1）。
+     *
+     * <p>给「Nope 之前那一句唱完就该神隐」这类时间点用 —— 不能写死第 0 句：
+     * 前奏那三句回来之后，第 0 句已经是 7.5 秒那句了。
+     */
+    public static int lastIndexBefore(int tick) {
+        int found = -1;
+        for (int i = 0; i < LINES.length; i++) {
+            if (LINES[i].tick() >= tick) {
+                break;
+            }
+            found = i;
+        }
+        return found;
+    }
+
+    /** 这一刻正在唱第几句：取「起点不晚于 {@code age}」的最后一句；还没开唱返回 -1。 */
+    public static int currentIndex(int age) {
+        int found = -1;
+        for (int i = 0; i < LINES.length; i++) {
+            if (LINES[i].tick() > age) {
+                break;
+            }
+            found = i;
+        }
+        return found;
+    }
+}
