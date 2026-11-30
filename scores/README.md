@@ -6,9 +6,9 @@
 
 ## 可视化编辑器（editor.html + 自包含页面）
 
-```bat
+```
 :: 把谱面 + 音频塞进编辑器，生成双击即用的页面（老脑蚀编辑器的做法）
-python scoresuild_editor_page.py scoresullet_angel.json path	o\music.ogg 编辑页.html
+python scores/build_editor_page.py scores/bullet_angel.json path/to/music.ogg 编辑页.html
 ```
 
 生成的是**自包含**页面（音频 base64 内嵌）：双击打开，谱面已载入、波形已出，
