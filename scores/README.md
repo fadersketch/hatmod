@@ -23,6 +23,9 @@ python scores/build_editor_page.py scores/bullet_angel.json path/to/music.ogg �
   长音拖两端改长度（主键道按住拖出一段）· `Ctrl+Z`/`Ctrl+Y` 撤销重做；
 - 视图：`Ctrl+滚轮` 缩放 · 滚轮平移 · 空格播放/暂停 · 跟播自动滚动 · 「整谱」一键缩放；
 - 右侧参数面板：BPM 网格、前奏分界、判定窗、光束段、歌词 JSON、统计；
+- **歌词逐字打点**（脑蚀老编辑器的 `chars[].t` 同款）：点一行歌词选中 →
+  `N` 给下一个字打当前播放头时刻、`Shift+N` 回退指针、拖字刻度微调；
+  右侧面板显示打点进度（已打 / 总数）；
 - 导出：**导出谱面 JSON**（`scores/<id>.json` 完整格式，直接 `generate`）或
   **导出 chart JSON**（`{ticks, vocal, holds, demo, demoHolds}`，兼容旧导入脚本）。
 
