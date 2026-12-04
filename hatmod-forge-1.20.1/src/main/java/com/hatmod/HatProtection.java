@@ -23,15 +23,17 @@ public final class HatProtection {
 
     @SubscribeEvent
     public static void onLivingHurt(net.minecraftforge.event.entity.living.LivingHurtEvent event) {
-        // 「脑蚀」连击奖励：黑帽同款闪避 —— 这一击完全落空，人瞬移到旁边
-        if (event.getEntity() instanceof net.minecraft.server.level.ServerPlayer player
-                && HatAbilities.hatStack(player).is(HatItems.BRAIN_HAT.get())
-                && BrainrotQte.consumeDodge(player)) {
+        // 「脑蚀」连击奖励：黑帽同款闪避 —— 这一击完全落空，人瞬移到旁边。
+        // 玩家和 Khragg 走同一个判定：他也要吃到连击攒来的闪避次数。
+        LivingEntity victim = event.getEntity();
+        if (HatAbilities.hatStack(victim).is(HatItems.BRAIN_HAT.get())
+                && BrainrotQte.hasDodge(victim)
+                && dodgeFlash(victim)) {
+            BrainrotQte.consumeDodge(victim);
             event.setCanceled(true);
-            dodgeFlash(player);
             return;
         }
-        if (event.getEntity().hasEffect(HatEffects.VULNERABLE.get())) {
+        if (victim.hasEffect(HatEffects.VULNERABLE.get())) {
             event.setAmount(event.getAmount() * VULNERABLE_MULTIPLIER);
         }
     }
@@ -58,18 +60,28 @@ public final class HatProtection {
      * <p>粒子只用原版就有的：{@code WITCH} / {@code PORTAL} 画紫环，{@code SQUID_INK} 当「黑影」，
      * 落点用 {@code END_ROD} 打一记白亮。声音三层叠起来 —— 末影传送（瞬移）、
      * 挥空的风（躲开）、音符盒「叮」（和节拍同一个语言）。
+     *
+     * @return 是否真的躲掉了（玩家随机传送 / 生物安全落点搜索成功才算）
      */
-    private static void dodgeFlash(net.minecraft.server.level.ServerPlayer player) {
-        if (!(player.level() instanceof net.minecraft.server.level.ServerLevel level)) {
-            return;
+    private static boolean dodgeFlash(LivingEntity wearer) {
+        if (!(wearer.level() instanceof net.minecraft.server.level.ServerLevel level)) {
+            return false;
         }
         // 老位置先记下来：瞬移之后就取不到了
-        double fromX = player.getX();
-        double fromY = player.getY();
-        double fromZ = player.getZ();
-        double dx = (player.getRandom().nextDouble() - 0.5D) * 8.0D;
-        double dz = (player.getRandom().nextDouble() - 0.5D) * 8.0D;
-        player.randomTeleport(fromX + dx, fromY, fromZ + dz, true);
+        double fromX = wearer.getX();
+        double fromY = wearer.getY();
+        double fromZ = wearer.getZ();
+        if (wearer instanceof net.minecraft.server.level.ServerPlayer player) {
+            double dx = (player.getRandom().nextDouble() - 0.5D) * 8.0D;
+            double dz = (player.getRandom().nextDouble() - 0.5D) * 8.0D;
+            if (!player.randomTeleport(fromX + dx, fromY, fromZ + dz, true)) {
+                return false;
+            }
+        } else if (!HatAbilities.blinkFromDodge(wearer)) {
+            // 生物没有「随机传送」那套玩家逻辑：走帽子闪避同款的安全落点搜索。
+            // 找不到落点就不算闪掉，这一击照常结算（闪避次数也不扣）。
+            return false;
+        }
 
         // 原地：两圈贴地的紫环 + 齐胸一圈传送门 + 黑影 + 倒转的传送门
         ring(level, net.minecraft.core.particles.ParticleTypes.WITCH, fromX, fromY + 0.3D, fromZ,
@@ -85,10 +97,10 @@ public final class HatProtection {
 
         // 落点：一记白亮 + 一圈收束的紫烟
         level.sendParticles(net.minecraft.core.particles.ParticleTypes.END_ROD,
-                player.getX(), player.getY() + 0.9D, player.getZ(),
+                wearer.getX(), wearer.getY() + 0.9D, wearer.getZ(),
                 10, 0.25D, 0.35D, 0.25D, 0.04D);
         ring(level, net.minecraft.core.particles.ParticleTypes.PORTAL,
-                player.getX(), player.getY() + 0.25D, player.getZ(), 0.75D, 20);
+                wearer.getX(), wearer.getY() + 0.25D, wearer.getZ(), 0.75D, 20);
 
         // 声音：末影传送 + 挥空的风 + 一声高音「叮」
         level.playSound(null, fromX, fromY, fromZ,
@@ -97,12 +109,15 @@ public final class HatProtection {
         level.playSound(null, fromX, fromY, fromZ,
                 net.minecraft.sounds.SoundEvents.PLAYER_ATTACK_SWEEP,
                 net.minecraft.sounds.SoundSource.PLAYERS, 0.8F, 1.7F);
-        level.playSound(null, player.getX(), player.getY(), player.getZ(),
+        level.playSound(null, wearer.getX(), wearer.getY(), wearer.getZ(),
                 net.minecraft.sounds.SoundEvents.NOTE_BLOCK_CHIME.value(),
                 net.minecraft.sounds.SoundSource.PLAYERS, 0.9F, 1.9F);
 
         // 屏幕：只发给挨打的本人 —— 整屏紫边 + 大字「闪避」
-        HatNetwork.sendQteDodge(player);
+        if (wearer instanceof net.minecraft.server.level.ServerPlayer player) {
+            HatNetwork.sendQteDodge(player);
+        }
+        return true;
     }
 
     /** 在 {@code (x, y, z)} 处画一个半径 {@code radius} 的粒子圆环（{@code count} 个均分）。 */

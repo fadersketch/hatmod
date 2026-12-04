@@ -3048,6 +3048,16 @@ public final class HatAbilities {
     }
 
     /**
+     * 挨打时的「闪避」用：把戴帽者传送到附近的安全落点（玩家 / 生物通用）。
+     *
+     * <p>和黑帽的闪避走同一套落点搜索；找不到安全点就返回 {@code false}，
+     * 调用方让这一击照常结算、闪避次数也不扣。
+     */
+    public static boolean blinkFromDodge(LivingEntity entity) {
+        return entity.level() instanceof ServerLevel level && blinkToSafety(level, entity, 0);
+    }
+
+    /**
      * 随机传送到附近的安全落点。随机方式与末影人一致，落点判定与末影珍珠同源
      * （向下找到可站立的地面、检查碰撞与液体），但不造成任何摔落伤害。
      *

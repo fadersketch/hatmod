@@ -362,9 +362,12 @@ public class Khragg extends PathfinderMob {
         return null;
     }
 
-    /** 复活返场之后节拍由服务端代打（见 {@link BrainrotQte#autoTapMob}）。 */
+    /**
+     * 戴着脑蚀就由服务端代打节拍（见 {@link BrainrotQte#autoTapMob}）——
+     * 复活返场后默认换上脑蚀，所以二阶段全程满连击；指令 / 刷怪蛋直接给他戴上时也一样。
+     */
     public boolean autoBeat() {
-        return this.revived;
+        return this.revived || HatAbilities.hatStack(this).is(HatItems.BRAIN_HAT.get());
     }
 
     // ------------------------------------------------------------------

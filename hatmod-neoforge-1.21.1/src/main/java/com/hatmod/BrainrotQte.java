@@ -144,13 +144,13 @@ final class BrainrotQte {
     private static final Map<UUID, State> STATES = new HashMap<>();
 
     /**
-     * 伴奏层**全自动**：谱子每走到一颗牛仔帽，就算替玩家按了一下。
+     * 伴奏层**全自动**：谱子每走到一颗牛仔帽，就算替戴帽者按了一下。
      *
      * <p>现在它只负责往同一个 0/10 里 +1，而且**光柱之外不累计** —— 前奏、停火那段、
-     * 收尾的伴奏都不算数，挂着机攒不出闪避。和玩家手打的主旋律共用
+     * 收尾的伴奏都不算数，挂着机攒不出闪避。和手打的主旋律共用
      * {@link #addDodgeProgress}：每拍 +1，攒满换 1 次闪避并立刻清零、从头再攒。
      */
-    private static void autoAccompaniment(ServerPlayer player, State state, int age) {
+    private static void autoAccompaniment(LivingEntity wearer, State state, int age) {
         if (!BrainrotBeats.inBeam(age)) {
             return;
         }
@@ -159,9 +159,11 @@ final class BrainrotQte {
             return;
         }
         state.accLast = index;
-        addDodgeProgress(player, state);
+        addDodgeProgress(wearer, state);
         // 只更新闪避 / 计数，不带判定：否则会把上一拍的 PERFECT/GOOD 再弹一次
-        HatNetwork.sendQteState(player, state.combo, RATING_NONE, dodgesOf(player.getUUID()));
+        if (wearer instanceof ServerPlayer player) {
+            HatNetwork.sendQteState(player, state.combo, RATING_NONE, dodgesOf(player.getUUID()));
+        }
     }
 
     /**
@@ -171,8 +173,8 @@ final class BrainrotQte {
      * 从头再攒 —— 玩家在奖励面板上看得见它在涨。闪避已经存满 {@link #MAX_DODGES}
      * 时不再计数：攒了也没处放。
      */
-    private static void addDodgeProgress(ServerPlayer player, State state) {
-        if (dodgesOf(player.getUUID()) >= MAX_DODGES) {
+    private static void addDodgeProgress(LivingEntity wearer, State state) {
+        if (dodgesOf(wearer.getUUID()) >= MAX_DODGES) {
             return;
         }
         state.acc++;
@@ -180,7 +182,7 @@ final class BrainrotQte {
             return;
         }
         state.acc = 0;
-        DODGES.merge(player.getUUID(), 1, Integer::sum);
+        DODGES.merge(wearer.getUUID(), 1, Integer::sum);
     }
 
 
@@ -303,9 +305,10 @@ final class BrainrotQte {
             }
         }
 
-        // 伴奏层全自动：走到牛仔帽拍点就替玩家按一下，够数自动送闪避（不参与判定）
-        if (state != null && wearer instanceof ServerPlayer accPlayer) {
-            autoAccompaniment(accPlayer, state, age);
+        // 伴奏层全自动：走到牛仔帽拍点就替戴帽者按一下，够数自动送闪避（不参与判定）。
+        // Khragg 戴帽时也要算 —— 代打只补主旋律的话，他攒闪避会比玩家慢一半。
+        if (state != null && (wearer instanceof ServerPlayer || autoBeat(wearer))) {
+            autoAccompaniment(wearer, state, age);
         }
         // 连续 10 秒一拍都没踩中（一局一次，只在计分段）：她替你着急
         if (state != null && !silenced(wearer.getUUID()) && state.lastHitAt >= 0
@@ -322,8 +325,7 @@ final class BrainrotQte {
         // 长音（1:08–1:10）：头拍踩上了就一直在「按住」状态 ——
         // 每 8 刻涨一层连击（持续得分），并让光柱一直保持在涌动态（一直是粗的、吃百分比加成）。
         int hold = BrainrotBeats.holdAt(age);
-        if (state != null && wearer instanceof ServerPlayer holder
-                && hold >= 0
+        if (state != null && hold >= 0
                 && BrainrotBeats.scores(age)
                 && state.holdHeadHit == BrainrotBeats.holdStart(hold)) {
             // 长音的效果：**头拍真踩上了**，而且**真的按住了**才算数。
@@ -334,15 +336,18 @@ final class BrainrotQte {
                 state.holdTicksHold = hold;
                 state.holdTicks = 0;
             }
-            // 代打（调参器里的「自动打拍」）等于玩家一直按着：不然长音在代打里永远不涨
-            boolean held = state.holding || autoTapping(holder);
+            // 代打（调参器里的「自动打拍」/ Khragg 的 autoBeat）等于一直按着：
+            // 不然长音在代打里永远不涨连击
+            boolean held = state.holding || autoTapping(wearer) || autoBeat(wearer);
             if (held) {
                 state.holdTicks++;
                 if (state.holdTicks % HOLD_COMBO_TICKS == 0) {
                     state.combo++;
                     state.bestCombo = Math.max(state.bestCombo, state.combo);
-                    HatNetwork.sendQteState(holder, state.combo, RATING_PERFECT,
-                            dodgesOf(holder.getUUID()));
+                    if (wearer instanceof ServerPlayer holder) {
+                        HatNetwork.sendQteState(holder, state.combo, RATING_PERFECT,
+                                dodgesOf(holder.getUUID()));
+                    }
                 }
                 if (state.surgeEnd < age + 2) {
                     state.surgeTicks = SURGE_TICKS_GOOD;
@@ -353,8 +358,9 @@ final class BrainrotQte {
             }
         }
 
-        // 打拍 buff 走「短效 + 每隔 10 刻续」，断了立刻掉，不会在曲终后残留
-        if (age % 10 == 0 && wearer instanceof ServerPlayer && wearer.isAlive()) {
+        // 打拍 buff 走「短效 + 每隔 10 刻续」，断了立刻掉，不会在曲终后残留。
+        // 对每个戴帽者都续 —— Khragg 也要吃满连击给抗性 / 生命恢复，不是只有玩家才配。
+        if (age % 10 == 0 && wearer.isAlive()) {
             int combo = comboOf(wearer);
             if (combo >= COMBO_RESISTANCE) {
                 wearer.addEffect(new MobEffectInstance(
@@ -565,26 +571,37 @@ final class BrainrotQte {
         if (player.isAlive()) {
             player.heal(perfect ? HEAL_PERFECT : HEAL_GOOD);
         }
-        // 连击奖励：每 10 连击攒一次「闪避」（黑帽同款），最多 3 次
-        int need = NEXT_DODGE_AT.getOrDefault(player.getUUID(), COMBO_PER_DODGE);
+        // 连击奖励：闪避、Teto 回血、光柱期间的闪避计数（和 Khragg 代打共用一份）
+        comboRewards(player, state, age);
+        HatNetwork.sendQteState(player, state.combo, state.rating,
+                dodgesOf(player.getUUID()), BrainrotBeats.tickAt(index));
+    }
+
+    /**
+     * 踩中一拍后的「连击奖励」：每 10 连击攒一次闪避、每 10 连击给四只 Teto 回血、
+     * 光柱期间每拍再给闪避计数 +1。
+     *
+     * <p>手动打拍和 Khragg 的代打走同一份 —— 「吃到脑蚀的全部加成」不能只在玩家身上成立。
+     */
+    private static void comboRewards(LivingEntity wearer, State state, int age) {
+        // 每 10 连击攒一次「闪避」（黑帽同款），最多 3 次
+        int need = NEXT_DODGE_AT.getOrDefault(wearer.getUUID(), COMBO_PER_DODGE);
         if (state.combo >= need) {
-            NEXT_DODGE_AT.put(player.getUUID(), need + COMBO_PER_DODGE);
+            NEXT_DODGE_AT.put(wearer.getUUID(), need + COMBO_PER_DODGE);
             // 存满了就不再给：连击攒的和打拍计数攒的共用同一个上限
-            int held = dodgesOf(player.getUUID());
+            int held = dodgesOf(wearer.getUUID());
             if (held < MAX_DODGES) {
-                DODGES.put(player.getUUID(), held + 1);
+                DODGES.put(wearer.getUUID(), held + 1);
             }
         }
         // 每 10 连击：四只 Teto 各回一口血
         if (state.combo % COMBO_PER_HEAL == 0) {
-            healTetos(player);
+            healTetos(wearer);
         }
         // 光柱期间踩上一拍：攒闪避的计数 +1（伴奏层和主旋律共用同一个 0/10）
         if (BrainrotBeats.inBeam(age)) {
-            addDodgeProgress(player, state);
+            addDodgeProgress(wearer, state);
         }
-        HatNetwork.sendQteState(player, state.combo, state.rating,
-                dodgesOf(player.getUUID()), BrainrotBeats.tickAt(index));
     }
 
     /**
@@ -605,14 +622,14 @@ final class BrainrotQte {
     }
 
     /**
-     * 前奏的击退：**按中一拍**就把周围的敌人从玩家身上推开（带一点上抛），按空了什么也不发生。
+     * 前奏的击退：**按中一拍**就把周围的敌人从戴帽者身上推开（带一点上抛），按空了什么也不发生。
      *
      * <p>前奏不给任何加成，所以这是那 21 秒里唯一的进攻手段 —— 节奏踩得越顺，清得越快。
      *
      * @return 判定结果（{@link #RATING_PERFECT} / {@link #RATING_GOOD} / {@link #RATING_NONE}），
      *         用来给 HUD 回一条反馈；附近没敌人也照回，不能「按了像没按」。
      */
-    private static int introKnockback(ServerPlayer player, int age) {
+    private static int introKnockback(LivingEntity wearer, int age) {
         int[] out = new int[1];
         int index = BrainrotBeats.nearest(age, out);
         int delta = Math.abs(out[0]);
@@ -623,22 +640,22 @@ final class BrainrotQte {
             return RATING_NONE;
         }
         // 同一拍只推一次：判定窗有好几刻，连点不该连着推
-        Integer lastIndex = INTRO_LAST_HIT.get(player.getUUID());
+        Integer lastIndex = INTRO_LAST_HIT.get(wearer.getUUID());
         if (lastIndex != null && lastIndex >= index) {
             return RATING_NONE;
         }
-        INTRO_LAST_HIT.put(player.getUUID(), index);
-        if (!(player.level() instanceof ServerLevel level)) {
+        INTRO_LAST_HIT.put(wearer.getUUID(), index);
+        if (!(wearer.level() instanceof ServerLevel level)) {
             return RATING_NONE;
         }
-        Vec3 center = player.position();
+        Vec3 center = wearer.position();
         boolean any = false;
         for (LivingEntity target : level.getEntitiesOfClass(LivingEntity.class,
-                player.getBoundingBox().inflate(INTRO_PUSH_RADIUS))) {
-            if (target == player || target instanceof Teto || target instanceof HatSummon) {
+                wearer.getBoundingBox().inflate(INTRO_PUSH_RADIUS))) {
+            if (target == wearer || target instanceof Teto || target instanceof HatSummon) {
                 continue;
             }
-            if (!HatAbilities.isEnemy(target, player)) {
+            if (!HatAbilities.isEnemy(target, wearer)) {
                 continue;
             }
             Vec3 away = target.position().subtract(center);
@@ -889,6 +906,16 @@ final class BrainrotQte {
     }
 
     /**
+     * 生物戴帽者（Khragg）的「全程代打」：戴着脑蚀就由服务端替他踩拍。
+     *
+     * <p>和调参器里的自动打拍不是同一个开关 —— 这是这顶帽子对 Khragg 的默认行为，
+     * 所以连击奖励（闪避 / Teto 回血 / 长音）都按玩家那一套给他。
+     */
+    private static boolean autoBeat(LivingEntity wearer) {
+        return wearer instanceof Khragg khragg && khragg.autoBeat();
+    }
+
+    /**
      * 自动打拍：正好踏在拍点上的那一刻替玩家按一下（调参器里的调试开关）。
      *
      * <p>走的是和手动按键完全一样的判定，只是把「准不准」这件事交给服务端 ——
@@ -951,14 +978,29 @@ final class BrainrotQte {
             state.holdHeadHit = tick;
         }
         state.missStreak = 0;
+        state.rating = RATING_PERFECT;
+        state.ratingAt = age;
+        // 前奏：和玩家手打完全一样 —— 按中一拍只把周围推开、记判定与得分，
+        // **不给连击 / 回血 / 加成**（连击是光柱倍率，前奏白送就超模了）
+        if (!scoring) {
+            state.hits++;
+            state.perfects++;
+            state.perfectStreak++;
+            state.lastHitAt = age;
+            state.score += SCORE_PERFECT;
+            introKnockback(wearer, age);
+            return;
+        }
         state.combo++;
         state.hits++;
         state.perfects++;
         state.perfectStreak++;
         state.lastHitAt = age;
         state.bestCombo = Math.max(state.bestCombo, state.combo);
-        state.rating = RATING_PERFECT;
-        state.ratingAt = age;
+        state.score += SCORE_PERFECT;
+        // 「那一声」那一拍同样代踩：声波 / 定身 / 易伤都是帽子的正经加成，
+        // 不能因为戴帽的不是玩家就整段没有（以前这里漏了，Khragg 的声波永远不会放）
+        BrainrotCycle.onNoteHit(wearer, tick);
         if (BrainrotBeats.inBeam(age)) {
             state.surgeTicks = SURGE_TICKS_PERFECT;
             state.surgeEnd = age + state.surgeTicks;
@@ -968,6 +1010,8 @@ final class BrainrotQte {
         if (wearer.isAlive()) {
             wearer.heal(HEAL_PERFECT);
         }
+        // 和玩家手打同一份连击奖励：闪避、Teto 回血、光柱期间的闪避计数
+        comboRewards(wearer, state, age);
     }
 
     /** 当前存着几次闪避（同步给 HUD 显示）。 */
@@ -1012,6 +1056,12 @@ final class BrainrotQte {
         return state == null ? 0 : state.goods;
     }
 
+    /** 还有没有连击攒下的闪避次数（先问再传送：传成功了才扣，传不出去就不算闪掉）。 */
+    static boolean hasDodge(LivingEntity living) {
+        Integer charges = DODGES.get(living.getUUID());
+        return charges != null && charges > 0;
+    }
+
     /** 吃掉一次闪避（挨打前调）：还有次数就返回 true，这一击应当完全落空。 */
     static boolean consumeDodge(LivingEntity living) {
         Integer charges = DODGES.get(living.getUUID());
@@ -1036,13 +1086,13 @@ final class BrainrotQte {
         return true;
     }
 
-    /** 里程碑奖励：这一轮的四只 Teto 各回 5% 最大生命，飘心给他们作证。 */
-    private static void healTetos(ServerPlayer player) {
-        if (!(player.level() instanceof ServerLevel level)) {
+    /** 里程碑奖励：这一轮的四只 Teto 各回 5% 最大生命，飘心给他们作证（玩家 / Khragg 都算）。 */
+    private static void healTetos(LivingEntity wearer) {
+        if (!(wearer.level() instanceof ServerLevel level)) {
             return;
         }
         // 同样走 UUID 名册（实体查询被换掉时 getEntitiesOfClass 会是空的）
-        for (Teto teto : Teto.ownedBy(player)) {
+        for (Teto teto : Teto.ownedBy(wearer)) {
             if (teto.isDeadOrDying()) {
                 continue;
             }
