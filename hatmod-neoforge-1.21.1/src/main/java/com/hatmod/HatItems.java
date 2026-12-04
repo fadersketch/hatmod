@@ -79,7 +79,19 @@ public final class HatItems {
     public static final DeferredHolder<Item, Item> ALL_HAT = hat("all_hat", ALL_MATERIAL);
 
     /** 创造模式专属的调参器：没有合成表，只能从创造物品栏里拿。 */
-    public static final DeferredHolder<Item, Item> TUNER = ITEMS.register("tuner", HatTunerItem::new);
+    /**
+     * 创造模式专属的调参器：没有合成表，只能从创造物品栏里拿。
+     *
+     * <p>注册时必须<b>按物理端分叉</b>：{@link HatTunerItem} 的 {@code openScreen()}
+     * 引用了客户端专属的 {@code Screen}，专用服上把这个类加载起来（哪怕只是
+     * {@code HatTunerItem::new} 的方法句柄）都会在类验证阶段把 {@code Screen} 拖进来，
+     * 被判成「invalid dist DEDICATED_SERVER」，整个模组加载失败。
+     * 服务端这边只留一个什么都不做的占位物品。
+     */
+    public static final DeferredHolder<Item, Item> TUNER = ITEMS.register("tuner",
+            () -> net.neoforged.fml.loading.FMLEnvironment.dist.isClient()
+                    ? new HatTunerItem()
+                    : new Item(new Item.Properties().stacksTo(1)));
 
     /**
      * 「神秘红毛钻头」：脑蚀的**中间产物**，没有自己的机制，纯粹是价格的一环。

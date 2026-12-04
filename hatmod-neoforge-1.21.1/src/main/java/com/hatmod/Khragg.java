@@ -1,11 +1,18 @@
 package com.hatmod;
 
 import net.minecraft.ChatFormatting;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
@@ -20,27 +27,22 @@ import net.minecraft.world.entity.ai.goal.MeleeAttackGoal;
 import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
 import net.minecraft.world.entity.ai.goal.RandomStrollGoal;
 import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
-import net.minecraft.world.entity.ai.util.LandRandomPos;
-import net.minecraft.world.item.enchantment.Enchantments;
-import net.minecraft.world.level.pathfinder.Path;
+import net.minecraft.world.entity.ai.util.GoalUtils;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.item.component.DyedItemColor;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.world.item.enchantment.Enchantment;
-import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.level.Level;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
-import net.minecraft.core.particles.ParticleTypes;
-import net.minecraft.sounds.SoundEvents;
-import net.minecraft.sounds.SoundSource;
-import net.minecraft.util.Mth;
+import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -48,7 +50,10 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
 
 import javax.annotation.Nullable;
+import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -62,6 +67,16 @@ import java.util.UUID;
  * 设为敌人，{@link HatAbilities} 的状态机会自动对他跑完整套蓄力 / 光柱 / 虚影）；
  * 打死玩家嘲一句；自己第一次死掉，死亡动画放完原地满血复活并换上 Teto 帽、
  * 节拍由服务端代打（全程满连击）；第二次被玩家打死才是真死亡。
+ *
+ * <p>走位分两段（判据见 {@link HatAbilities#mustFlee} / {@link #firing}）：
+ * <ul>
+ *   <li><b>躲避期</b>（蓄力 / 脑蚀非照射段）：{@link DodgeGoal} 占住移动权，和威胁
+ *       保持 {@code 6~17} 格的风筝环带，一刻不停地绕圈 / 拉开，挨打立刻爆逃，
+ *       被围死就闪现脱身 —— 一切为了活到光柱亮起来；</li>
+ *   <li><b>光柱期</b>（照射 / 脑蚀照射窗口）：{@link PursuitGoal} 压上去打 ——
+ *       加速追、拉远就蓄势突进、一直追不上就闪到身边劈一刀；</li>
+ *   <li>两段之间 / 平时：原版近战 + 突进 / 跳劈（{@link DashGoal} / {@link SlamGoal}）。</li>
+ * </ul>
  */
 public class Khragg extends PathfinderMob {
 
@@ -78,6 +93,20 @@ public class Khragg extends PathfinderMob {
 
     /** 台词的收听半径（格）。 */
     private static final double TALK_RANGE = 48.0D;
+
+    // ---------------- 走位参数 ----------------
+    /** 光柱射程（格），和帽子那边 {@code HatAbilities.FLASH_RANGE} 对齐：躲出这个圈光柱就锁不到人。 */
+    private static final double BEAM_RANGE = 24.0D;
+    /** 风筝环带：躲避期和威胁保持在这里面 —— 不被贴脸，也稳稳留在光柱射程内。 */
+    private static final double RING_IDEAL = 13.5D;
+    private static final double RING_FAR = 17.0D;
+    /** 贴身线：威胁进了这个距离、或者刚挨了打，立刻爆发出逃。 */
+    private static final double PANIC_RANGE = 6.0D;
+
+    /** 落点竖直搜索顺序：先原地、再上一步、再下 1~2 格（跳崖不做）。 */
+    private static final int[] STEP_ORDER = {0, 1, -1, -2};
+    /** 瞬移落点搜索范围更大：上 3、下 4 格。 */
+    private static final int[] BLINK_ORDER = {0, 1, 2, 3, -1, -2, -3, -4};
 
     @Nullable
     private UUID angerTarget;
@@ -99,8 +128,11 @@ public class Khragg extends PathfinderMob {
     private double lastX;
     private double lastZ;
     /** 突进 / 跳劈的冷却刻。 */
-    private long nextDash;
     private long nextSlam;
+    private long nextDash;
+    /** 躲避期走位 Goal：挨打时由 {@link #hurt} 拨响它的「爆逃」闹钟。 */
+    @Nullable
+    private DodgeGoal dodge;
 
     public Khragg(EntityType<? extends Khragg> type, Level level) {
         super(type, level);
@@ -122,14 +154,22 @@ public class Khragg extends PathfinderMob {
 
     @Override
     protected void registerGoals() {
-        // 1) 蓄力期走位：不是瞎跑 —— 挑「站得住、刚好在射程里、中间没遮挡」的落点，
-        //    到位就站定摆姿势，把蓄力演完
-        this.goalSelector.addGoal(1, new RetreatGoal());
-        // 2) 他自己的两招：拉远了突进；近身 / 被围住跳劈横扫
-        this.goalSelector.addGoal(2, new DashGoal());
+        // 1) 躲避期走位（蓄力 / 脑蚀非照射段）。
+        //    **必须声明 MOVE 标志**才锁得住移动权：原版 GoalSelector 是按标志抢权的，
+        //    不声明标志的 Goal 谁都能插一脚。早先那版没声明，近战 Goal 和它同时在跑，
+        //    每 4~10 刻就把导航改回「朝目标走」—— 于是他一头贴到人脸上站着空挥
+        //    （doHurtTarget 在躲避期不出手），就是「站桩挨打不逃跑」。
+        this.dodge = new DodgeGoal();
+        this.goalSelector.addGoal(1, this.dodge);
+        // 2) 跳劈横扫：够得着 / 被围住就先砸，优先级压在追击之上
         this.goalSelector.addGoal(2, new SlamGoal());
-        this.goalSelector.addGoal(3, new MeleeAttackGoal(this, 1.05D, true));
-        // 3) 打完了自己走回出生点
+        // 3) 光柱期：乘胜追击（追、突进、闪身、出剑）
+        this.goalSelector.addGoal(3, new PursuitGoal());
+        // 3) 平时拉远了突进（和上一条的启用条件互斥：一个只在光柱期，一个只在非光柱期）
+        this.goalSelector.addGoal(3, new DashGoal());
+        // 4) 常规近战
+        this.goalSelector.addGoal(4, new MeleeAttackGoal(this, 1.05D, true));
+        // 5) 打完了自己走回出生点
         this.goalSelector.addGoal(6, new ReturnHomeGoal());
         this.goalSelector.addGoal(7, new RandomStrollGoal(this, 0.6D, 60));
         this.goalSelector.addGoal(9, new LookAtPlayerGoal(this, Player.class, 8.0F));
@@ -208,14 +248,14 @@ public class Khragg extends PathfinderMob {
         if (this.getTarget() != null && Teto.isBulletAngel(this.getTarget())) {
             this.setTarget(null);
         }
-        // 追击兜底：目标还在，但追不上（太远 / 原地打转）—— 重寻路，再不行闪过去
+        // 追击兜底：目标还在，但追不上（太远 / 原地打转）—— 重寻路，再不行闪过去。
+        // 躲避期 / 光柱期各有自己的走位 Goal，这里只在「平时」生效（见 combatFallback）。
         if (target != null && now % 10L == 0L) {
-            this.chaseFallback(level, target);
+            this.combatFallback(level, target);
         }
     }
 
-    private void enchantSword(ItemStack sword,
-                              net.minecraft.resources.ResourceKey<Enchantment> key, int level) {
+    private void enchantSword(ItemStack sword, ResourceKey<Enchantment> key, int level) {
         sword.enchant(this.level().registryAccess()
                 .lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(key), level);
     }
@@ -272,6 +312,11 @@ public class Khragg extends PathfinderMob {
             // 不再是「最后一个摸我的人」独占。
             this.aggressors.put(attacker.getUUID(), level.getGameTime());
             this.lastCombatTick = level.getGameTime();
+            // 挨了打（哪怕这一下会被帽子的闪避免掉）就让躲避期的走位立刻爆逃 ——
+            // 「挨打了也不逃跑」就是从这一步开始治的。
+            if (this.dodge != null) {
+                this.dodge.panic(level.getGameTime());
+            }
             if (attacker instanceof ServerPlayer player) {
                 boolean firstTime = this.angerTarget == null;
                 this.angerTarget = player.getUUID();
@@ -431,6 +476,15 @@ public class Khragg extends PathfinderMob {
      */
     private void chooseTarget(ServerLevel level, long now) {
         this.aggressors.entrySet().removeIf(e -> now - e.getValue() > 600L);
+        // 当前目标还活着、还打得着：给账本续期。蓄力 + 照射最长 29.4 + 8 秒，
+        // 30 秒的记忆会在光柱正亮着的时候把非玩家目标忘掉 —— 目标一丢，
+        // 照射期就没人可追了（玩家目标走 angerTarget，不受这条影响）。
+        LivingEntity current = this.getTarget();
+        if (current != null && current.isAlive() && !current.isRemoved()
+                && !(current instanceof Player) && this.hates(current)
+                && this.distanceToSqr(current) < 48.0D * 48.0D) {
+            this.aggressors.put(current.getUUID(), now);
+        }
         LivingEntity best = null;
         double bestScore = Double.MAX_VALUE;
         for (Map.Entry<UUID, Long> entry : this.aggressors.entrySet()) {
@@ -469,9 +523,12 @@ public class Khragg extends PathfinderMob {
 
     /**
      * 追击兜底：原版寻路碰到「跳不上去、绕不过去」的地形会一直原地蹭。
-     * 每 10 刻查一次 —— 距离超过 40 格，或者连续 2 秒没挪动：先重寻路，不行就直接闪过去。
+     *
+     * <p>只管「平时」：躲避期要的是拉开距离（卡住由 {@link DodgeGoal} 自己闪现解决），
+     * 光柱期由 {@link PursuitGoal} 全权负责（突进 + 闪身）—— 在这里把人往目标身边送，
+     * 等于在蓄力期把他送回刀口上。
      */
-    private void chaseFallback(ServerLevel level, Player target) {
+    private void combatFallback(ServerLevel level, Player target) {
         double distSq = this.distanceToSqr(target);
         if (distSq > 96.0D * 96.0D) {
             // 96 格开外就已经不是「追击」了 —— 多半是刚被打死重生走 / 换了维度。
@@ -480,8 +537,11 @@ public class Khragg extends PathfinderMob {
             this.setTarget(null);
             return;
         }
+        if (HatAbilities.mustFlee(this) || firing(this)) {
+            return;
+        }
         if (distSq > 40.0D * 40.0D) {
-            this.teleportNear(level, target);
+            this.teleportNear(level, target, 5.0D, 10.0D);
             return;
         }
         double moved = Math.abs(this.getX() - this.lastX) + Math.abs(this.getZ() - this.lastZ);
@@ -494,7 +554,7 @@ public class Khragg extends PathfinderMob {
                 if (this.getNavigation().createPath(target, 0) != null) {
                     this.getNavigation().moveTo(target, 1.25D);
                 } else {
-                    this.teleportNear(level, target);
+                    this.teleportNear(level, target, 5.0D, 10.0D);
                 }
             }
         } else {
@@ -502,35 +562,128 @@ public class Khragg extends PathfinderMob {
         }
     }
 
-    /** 闪到目标身边 5~10 格，找一个真能站的点；找不到就拉倒，绝不往虚空里跳。 */
-    private void teleportNear(ServerLevel level, Entity target) {
+    /** 闪到目标身边（{@code minDist~maxDist} 格），找一个真能站的点；找不到返回 false。 */
+    private boolean teleportNear(ServerLevel level, Entity target, double minDist, double maxDist) {
         for (int i = 0; i < 16; i++) {
             double angle = Math.PI * 2.0D * this.random.nextDouble();
-            double dist = 5.0D + this.random.nextDouble() * 5.0D;
-            int x = Mth.floor(target.getX() + Math.cos(angle) * dist);
-            int z = Mth.floor(target.getZ() + Math.sin(angle) * dist);
-            int y = Mth.floor(target.getY());
-            for (int dy = 3; dy >= -4; dy--) {
-                BlockPos pos = new BlockPos(x, y + dy, z);
-                if (!level.isEmptyBlock(pos) || !level.isEmptyBlock(pos.above())) {
-                    continue;
-                }
-                BlockPos ground = pos.below();
-                if (!level.getBlockState(ground).isFaceSturdy(level, ground, Direction.UP)
-                        || !level.getFluidState(pos).isEmpty()
-                        || !level.getFluidState(ground).isEmpty()) {
-                    continue;
-                }
-                this.getNavigation().stop();
-                this.teleportTo(x + 0.5D, y + dy, z + 0.5D);
-                level.sendParticles(ParticleTypes.PORTAL, this.getX(), this.getY() + 1.0D,
-                        this.getZ(), 30, 0.4D, 0.7D, 0.4D, 0.25D);
-                level.playSound(null, this.getX(), this.getY(), this.getZ(),
-                        SoundEvents.ENDERMAN_TELEPORT, SoundSource.HOSTILE, 1.0F, 0.7F);
-                this.lastCombatTick = level.getGameTime();
-                return;
+            double dist = minDist + this.random.nextDouble() * (maxDist - minDist);
+            BlockPos feet = findLanding(level,
+                    Mth.floor(target.getX() + Math.cos(angle) * dist),
+                    Mth.floor(target.getY()),
+                    Mth.floor(target.getZ() + Math.sin(angle) * dist));
+            if (feet == null) {
+                continue;
+            }
+            blinkTo(level, Vec3.atBottomCenterOf(feet));
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 躲避期的「闪现拉开」：往背向威胁的那半圈里找一个站得住、没闪出光柱射程的落点。
+     * 被围死 / 卡墙 / 贴身又没路可走的时候用（{@link DodgeGoal} 限频 10 秒一次）。
+     */
+    private boolean blinkAway(ServerLevel level, LivingEntity threat, long now) {
+        Vec3 self = this.position();
+        Vec3 away = flat(threat.position().subtract(self));
+        double baseAngle = away.lengthSqr() > 1.0E-4D
+                ? Math.atan2(away.z, away.x)
+                : this.random.nextDouble() * Math.PI * 2.0D;
+        BlockPos best = null;
+        double bestScore = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < 24; i++) {
+            double angle = baseAngle + (this.random.nextDouble() - 0.5D) * Math.PI * 1.2D;
+            double radius = 7.0D + this.random.nextDouble() * 5.0D;
+            BlockPos feet = findLanding(level,
+                    Mth.floor(self.x + Math.cos(angle) * radius),
+                    Mth.floor(self.y),
+                    Mth.floor(self.z + Math.sin(angle) * radius));
+            if (feet == null) {
+                continue;
+            }
+            double dist = Vec3.atBottomCenterOf(feet).distanceTo(threat.position());
+            if (dist > BEAM_RANGE - 3.0D || dist <= self.distanceTo(threat.position())) {
+                continue;   // 只往更远、但还照得到的地方闪
+            }
+            double score = dist + this.openSides(feet) * 0.5D;
+            if (score > bestScore) {
+                bestScore = score;
+                best = feet;
             }
         }
+        if (best == null) {
+            return false;
+        }
+        blinkTo(level, Vec3.atBottomCenterOf(best));
+        return true;
+    }
+
+    /** 一次瞬移：停寻路、清动量、两头撒末影粒子、放末影人音效。 */
+    private void blinkTo(ServerLevel level, Vec3 pos) {
+        Vec3 origin = this.position();
+        this.getNavigation().stop();
+        this.teleportTo(pos.x, pos.y, pos.z);
+        this.setDeltaMovement(Vec3.ZERO);
+        this.resetFallDistance();
+        this.hurtMarked = true;
+        for (Vec3 at : new Vec3[]{origin, pos}) {
+            level.sendParticles(ParticleTypes.PORTAL, at.x, at.y + 1.0D, at.z,
+                    30, 0.4D, 0.7D, 0.4D, 0.25D);
+        }
+        level.playSound(null, pos.x, pos.y, pos.z,
+                SoundEvents.ENDERMAN_TELEPORT, SoundSource.HOSTILE, 1.0F, 0.7F);
+        this.lastCombatTick = level.getGameTime();
+        this.lastX = this.getX();
+        this.lastZ = this.getZ();
+    }
+
+    /** 从 {@code (x,y,z)} 起上下找能站人的落点：上 3、下 4 格，找不到返回 null。 */
+    @Nullable
+    private BlockPos findLanding(ServerLevel level, int x, int y, int z) {
+        BlockPos base = new BlockPos(x, y, z);
+        for (int dy : BLINK_ORDER) {
+            BlockPos feet = base.above(dy);
+            if (this.isSafeGround(level, feet)) {
+                return feet;
+            }
+        }
+        return null;
+    }
+
+    /** 躲避落点：只允许原地 / 上一步 / 下 1~2 格（跳崖不做）。 */
+    @Nullable
+    private BlockPos standableNear(ServerLevel level, int x, int y, int z) {
+        BlockPos base = new BlockPos(x, y, z);
+        for (int dy : STEP_ORDER) {
+            BlockPos feet = base.above(dy);
+            if (this.isSafeGround(level, feet)) {
+                return feet;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 这里能不能站人：两格空、脚下是实心地面、不是水 / 岩浆 / 岩浆块 / 火，
+     * 而且寻路本身也不讨厌这个位置（{@link GoalUtils#hasMalus} 覆盖仙人掌、细雪、
+     * 岩浆、火这些「damage / danger」类）。
+     */
+    private boolean isSafeGround(ServerLevel level, BlockPos feet) {
+        BlockPos ground = feet.below();
+        if (!level.isEmptyBlock(feet) || !level.isEmptyBlock(feet.above())) {
+            return false;
+        }
+        if (!level.getBlockState(ground).isFaceSturdy(level, ground, Direction.UP)) {
+            return false;
+        }
+        if (!level.getFluidState(feet).isEmpty() || !level.getFluidState(ground).isEmpty()) {
+            return false;
+        }
+        if (level.getBlockState(ground).is(Blocks.MAGMA_BLOCK)) {
+            return false;
+        }
+        return !GoalUtils.hasMalus(this, feet);
     }
 
     /** 从 {@code from} 的眼睛高度到目标眼睛之间有没有遮挡（光柱 / 突进都得能过去）。 */
@@ -560,118 +713,34 @@ public class Khragg extends PathfinderMob {
                 this.getBoundingBox().inflate(radius), this::hates).size();
     }
 
-    // ==================================================================
-    // 走位 & 招式
-    // ==================================================================
-
     /**
-     * 被动期只逃不打：一阶段蓄力期、二阶段非光束段都算
-     * （判据见 {@link HatAbilities#mustFlee}）。
-     *
-     * <p>这个 Goal 在整个被动段落里一直占着移动权（优先级 1），近战 Goal 抢不到人；
-     * 它只挑一个 <b>跑得动、不在水里、不是死角、和敌人还有射界</b> 的落点，
-     * 跑到了立刻再挑下一个 —— 整段都在拉开距离，不会站定挨打。
+     * 现在该躲 / 该追的那一个：自己的索敌目标；没有目标（比如怪先动的手还没落地）
+     * 就退而取帽子认定的最近敌人 —— 躲避期不能因为「没设 target」就傻站着。
      */
-    class RetreatGoal extends Goal {
-
-        /** 逃命时想保持的距离：够远不至于被贴脸，又不至于跑出 40 格光柱射程。 */
-        private static final double KEEP_RANGE = 22.0D;
-        /** 候选点最远到这个距离就打住：再远光柱就够不着了。 */
-        private static final double MAX_RANGE = 30.0D;
-
-        private long nextRepick;
-
-        @Override
-        public boolean canUse() {
-            return Khragg.this.level() instanceof ServerLevel
-                    && Khragg.this.getTarget() != null
-                    && HatAbilities.mustFlee(Khragg.this);
+    @Nullable
+    private LivingEntity threat() {
+        LivingEntity target = this.getTarget();
+        if (target != null && target.isAlive() && !target.isRemoved() && !Teto.isBulletAngel(target)) {
+            return target;
         }
+        return HatAbilities.findNearestEnemy(this);
+    }
 
-        @Override
-        public boolean canContinueToUse() {
-            return Khragg.this.getTarget() != null
-                    && HatAbilities.mustFlee(Khragg.this);
+    /** 现在是不是「光柱亮着、该压上去打」的段落：一阶段照射期，或二阶段的照射窗口。 */
+    private static boolean firing(LivingEntity self) {
+        if (HatAbilities.isFlashing(self)) {
+            return true;
         }
+        return BrainrotCycle.isRunning(self) && BrainrotCycle.beamWindow(self);
+    }
 
-        @Override
-        public void start() {
-            this.nextRepick = 0L;
-            Khragg.this.getNavigation().setSpeedModifier(1.4D);
-            repickPath();
-        }
+    private static Vec3 flat(Vec3 v) {
+        return new Vec3(v.x, 0.0D, v.z);
+    }
 
-        @Override
-        public void tick() {
-            LivingEntity target = Khragg.this.getTarget();
-            if (target == null || !(Khragg.this.level() instanceof ServerLevel level)) {
-                return;
-            }
-            if (!Khragg.this.getNavigation().isDone()) {
-                return;   // 还在跑
-            }
-            long now = level.getGameTime();
-            if (now < this.nextRepick) {
-                return;
-            }
-            // 到了就再挑下一个点：整段被动期都在移动，不站定
-            this.nextRepick = now + 10L;
-            repickPath();
-        }
-
-        /** 抓 8 个「背向目标」的候选点打分：先求跑出去，再求有射界、不成死角。 */
-        private void repickPath() {
-            LivingEntity target = Khragg.this.getTarget();
-            if (target == null) {
-                return;
-            }
-            Vec3 best = null;
-            double bestScore = Double.NEGATIVE_INFINITY;
-            for (int i = 0; i < 8; i++) {
-                Vec3 spot = LandRandomPos.getPosAway(Khragg.this, 16, 8,
-                        Vec3.atBottomCenterOf(target.blockPosition()));
-                if (spot == null) {
-                    continue;
-                }
-                double dist = spot.distanceTo(target.position());
-                if (dist > MAX_RANGE) {
-                    continue;   // 跑太远，蓄力完光柱就打不着了
-                }
-                double score = -Math.abs(dist - KEEP_RANGE) * 1.2D;
-                BlockPos at = BlockPos.containing(spot);
-                BlockPos ground = at.below();
-                // 脚下得踩得住
-                if (Khragg.this.level().getBlockState(ground)
-                        .isFaceSturdy(Khragg.this.level(), ground, Direction.UP)) {
-                    score += 3.0D;
-                }
-                // 水 / 岩浆 / 岩浆块：逃命不能往里面跑
-                if (!Khragg.this.level().getFluidState(at).isEmpty()
-                        || !Khragg.this.level().getFluidState(ground).isEmpty()
-                        || Khragg.this.level().getBlockState(ground).is(Blocks.MAGMA_BLOCK)) {
-                    score -= 20.0D;
-                }
-                // 死角（三面是墙）不钻
-                score += Khragg.this.openSides(at) * 2.0D;
-                // 留一条射界：蓄力一结束就能直接开火
-                if (Khragg.this.hasClearShot(spot, target)) {
-                    score += 5.0D;
-                }
-                // 别横穿整个场地
-                score -= spot.distanceTo(Khragg.this.position()) * 0.2D;
-                if (score > bestScore) {
-                    bestScore = score;
-                    best = spot;
-                }
-            }
-            if (best == null) {
-                return;   // 实在没地方跑（被围死 / 悬崖边）就保持当前动作
-            }
-            Path path = Khragg.this.getNavigation().createPath(best.x, best.y, best.z, 0);
-            if (path != null) {
-                Khragg.this.getNavigation().moveTo(path, 1.4D);
-            }
-        }
+    private static Vec3 unit(Vec3 v) {
+        double len = v.length();
+        return len > 1.0E-4D ? v.scale(1.0D / len) : Vec3.ZERO;
     }
 
     /** 这个落点四面有几面是能走出去的（0~4）：0~1 就是死角，逃命时别钻。 */
@@ -690,14 +759,470 @@ public class Khragg extends PathfinderMob {
         return open;
     }
 
+    /** 躲避期落点打分用的小容器。 */
+    private static final class Spot {
+        final Vec3 pos;
+        final BlockPos feet;
+        final double score;
+        @Nullable
+        final Path path;
+
+        Spot(Vec3 pos, BlockPos feet, double score, @Nullable Path path) {
+            this.pos = pos;
+            this.feet = feet;
+            this.score = score;
+            this.path = path;
+        }
+    }
+
+    // ==================================================================
+    // 走位 & 招式
+    // ==================================================================
+
     /**
-     * 「最强的矛」第一式 · 突进：距离拉开了先摆 0.6 秒架势，然后一路加速撞过去。
+     * 躲避期走位（蓄力期 / 脑蚀非照射段，判据见 {@link HatAbilities#mustFlee}）。
+     *
+     * <p>它声明了 {@link Goal.Flag#MOVE} 和 {@link Goal.Flag#LOOK} —— 原版 {@code GoalSelector}
+     * 是<b>按标志锁权</b>的，没声明标志的 Goal 什么也锁不住。早先的「蓄力走位」就没声明：
+     * 它和近战 Goal 同时在跑，近战每 4~10 刻把导航改回「朝目标走」，于是他一路贴到人脸上
+     * 站着空挥（{@link #doHurtTarget} 在躲避期不出手）—— 这就是「站桩挨打不逃跑」的来历。
+     *
+     * <p>现在的走法是一圈一圈地<b>风筝</b>：
+     * <ul>
+     *   <li>威胁进了 {@link #PANIC_RANGE}、或者刚挨了打（{@link #hurt} 里拨的闹钟）→
+     *       <b>爆发逃</b>：背向威胁挑最远的落点，移速 ×1.5；</li>
+     *   <li>有箭 / 火球正朝他飞 → 顺着弹道的垂直方向<b>侧闪</b>；</li>
+     *   <li>离威胁太远（出了 {@link #RING_FAR}）→ <b>往回带</b>：光柱射程只有 24 格，
+     *       跑远了照不到人；</li>
+     *   <li>其余时间在环带里<b>绕圈横移</b>（时不时换个绕向），一刻不停。</li>
+     * </ul>
+     * 落点打分还看：离别的敌人远不远、是不是死角、有没有射界、脚下是不是水 / 岩浆 /
+     * 岩浆块 / 崖边。被围死、贴身又没路可走的时候<b>闪现拉开</b>（末影粒子，10 秒一次）。
+     */
+    class DodgeGoal extends Goal {
+
+        private static final double ESCAPE_SPEED = 1.5D;
+        private static final double ORBIT_SPEED = 1.2D;
+        private static final double CLOSE_SPEED = 1.35D;
+        /** 挨打后的「爆逃」持续刻。 */
+        private static final long PANIC_TICKS = 24L;
+        /** 闪现拉开的冷却。 */
+        private static final long BLINK_COOLDOWN = 200L;
+        private static final int DIR_SAMPLES = 13;
+        private static final double[] RADII = {4.5D, 8.0D};
+
+        private long nextThink;
+        private long panicUntil;
+        private long nextBlink;
+        private long nextFlip;
+        private int strafe = 1;
+        private Vec3 lastDir = Vec3.ZERO;
+        private double anchorX;
+        private double anchorZ;
+        private int stillTicks;
+
+        DodgeGoal() {
+            this.setFlags(EnumSet.of(Goal.Flag.MOVE, Goal.Flag.LOOK));
+        }
+
+        @Override
+        public boolean canUse() {
+            return Khragg.this.level() instanceof ServerLevel
+                    && HatAbilities.mustFlee(Khragg.this)
+                    && Khragg.this.threat() != null;
+        }
+
+        @Override
+        public boolean canContinueToUse() {
+            return HatAbilities.mustFlee(Khragg.this) && Khragg.this.threat() != null;
+        }
+
+        @Override
+        public boolean requiresUpdateEveryTick() {
+            return true;
+        }
+
+        @Override
+        public void start() {
+            this.nextThink = 0L;
+            this.panicUntil = 0L;
+            this.nextFlip = 0L;
+            this.stillTicks = 0;
+            this.anchorX = Khragg.this.getX();
+            this.anchorZ = Khragg.this.getZ();
+        }
+
+        @Override
+        public void stop() {
+            Khragg.this.getNavigation().setSpeedModifier(1.0D);
+        }
+
+        /** 挨了一下（哪怕这一下被帽子的闪避免掉了）：立刻爆逃，并且换一边绕。 */
+        void panic(long now) {
+            this.panicUntil = now + PANIC_TICKS;
+            this.nextThink = 0L;
+            this.strafe = -this.strafe;
+        }
+
+        @Override
+        public void tick() {
+            LivingEntity threat = Khragg.this.threat();
+            if (threat == null || !(Khragg.this.level() instanceof ServerLevel level)) {
+                return;
+            }
+            long now = level.getGameTime();
+            // 整段都盯着威胁：光柱 / 蓄力姿势朝着他，玩家也一眼看得出他在防谁
+            Khragg.this.getLookControl().setLookAt(threat, 40.0F, 40.0F);
+            // 箭 / 火球要抢时间：4 刻扫一次，看到了立刻侧闪
+            Vec3 arrow = now % 4L == 0L ? incoming(level) : null;
+            if (arrow != null) {
+                this.nextThink = 0L;
+            }
+            if (now >= this.nextThink) {
+                this.nextThink = now + (arrow != null ? 4L : now < this.panicUntil ? 3L : 8L);
+                think(level, threat, now, arrow);
+            }
+            // 卡住检测（10 刻一量）：想走走不动就换边，贴身还卡住就闪现拉开
+            if (now % 10L == 0L) {
+                double moved = Math.abs(Khragg.this.getX() - this.anchorX)
+                        + Math.abs(Khragg.this.getZ() - this.anchorZ);
+                this.anchorX = Khragg.this.getX();
+                this.anchorZ = Khragg.this.getZ();
+                if (!Khragg.this.getNavigation().isDone() && moved < 0.15D) {
+                    if (++this.stillTicks >= 2) {
+                        this.stillTicks = 0;
+                        this.strafe = -this.strafe;
+                        this.nextThink = 0L;
+                        Khragg.this.getNavigation().stop();
+                        if (Khragg.this.distanceTo(threat) < PANIC_RANGE + 2.0D
+                                && now >= this.nextBlink && Khragg.this.blinkAway(level, threat, now)) {
+                            this.nextBlink = now + BLINK_COOLDOWN;
+                        }
+                    }
+                } else {
+                    this.stillTicks = 0;
+                }
+            }
+        }
+
+        /** 12 格内有没有弹射体正朝他飞（弹道延长线离他不到 2.5 格）：有就返回它的水平速度方向。 */
+        @Nullable
+        private Vec3 incoming(ServerLevel level) {
+            Vec3 body = Khragg.this.position().add(0.0D, 1.0D, 0.0D);
+            for (Projectile projectile : level.getEntitiesOfClass(Projectile.class,
+                    Khragg.this.getBoundingBox().inflate(12.0D))) {
+                Vec3 velocity = projectile.getDeltaMovement();
+                if (velocity.lengthSqr() < 0.04D) {
+                    continue;
+                }
+                Vec3 ahead = projectile.position().add(velocity.normalize().scale(14.0D));
+                if (ahead.distanceTo(body) <= 2.5D) {
+                    return unit(flat(velocity));
+                }
+            }
+            return null;
+        }
+
+        private void think(ServerLevel level, LivingEntity threat, long now, @Nullable Vec3 arrow) {
+            double dist = Khragg.this.distanceTo(threat);
+            Vec3 self = Khragg.this.position();
+            Vec3 toThreat = unit(flat(threat.position().subtract(self)));
+            Vec3 away = toThreat.scale(-1.0D);
+            int mode;
+            Vec3 baseDir;
+            double spread;
+            if (arrow != null) {
+                // 侧闪：取弹道的垂直方向，挑同时也在远离射击者的那一边
+                Vec3 side = new Vec3(-arrow.z, 0.0D, arrow.x);
+                if (side.dot(away) < 0.0D) {
+                    side = side.scale(-1.0D);
+                }
+                baseDir = unit(side);
+                spread = 0.7D;
+                mode = dist < PANIC_RANGE ? 0 : 1;
+            } else if (now < this.panicUntil || dist < PANIC_RANGE) {
+                baseDir = away;
+                spread = 1.0D;
+                mode = 0;
+            } else if (dist > RING_FAR) {
+                baseDir = toThreat;
+                spread = 0.8D;
+                mode = 2;
+            } else {
+                if (now >= this.nextFlip) {
+                    this.strafe = -this.strafe;
+                    this.nextFlip = now + 80L + level.getRandom().nextInt(80);
+                }
+                baseDir = new Vec3(-toThreat.z * this.strafe, 0.0D, toThreat.x * this.strafe);
+                spread = 0.7D;
+                mode = 1;
+            }
+            if (baseDir.lengthSqr() < 1.0E-4D) {
+                // 威胁就在头顶正上方：随便挑个方向绕
+                double r = level.getRandom().nextDouble() * Math.PI * 2.0D;
+                baseDir = new Vec3(Math.cos(r), 0.0D, Math.sin(r));
+            }
+            List<LivingEntity> others = new ArrayList<>();
+            for (LivingEntity other : level.getEntitiesOfClass(LivingEntity.class,
+                    Khragg.this.getBoundingBox().inflate(14.0D),
+                    entity -> entity != threat && Khragg.this.hates(entity))) {
+                others.add(other);
+            }
+            Spot spot = pickSpot(level, threat, others, baseDir, spread, mode);
+            if (spot != null && spot.path != null) {
+                double speed = mode == 0 ? ESCAPE_SPEED : mode == 1 ? ORBIT_SPEED : CLOSE_SPEED;
+                Khragg.this.getNavigation().moveTo(spot.path, speed);
+                this.lastDir = unit(flat(spot.pos.subtract(self)));
+                return;
+            }
+            // 没路可走（被围死 / 三面是墙）：贴身就闪现拉开
+            if (dist < PANIC_RANGE + 2.0D && now >= this.nextBlink
+                    && Khragg.this.blinkAway(level, threat, now)) {
+                this.nextBlink = now + BLINK_COOLDOWN;
+            }
+        }
+
+        @Nullable
+        private Spot pickSpot(ServerLevel level, LivingEntity threat, List<LivingEntity> others,
+                              Vec3 baseDir, double spread, int mode) {
+            Vec3 self = Khragg.this.position();
+            double baseAngle = Math.atan2(baseDir.z, baseDir.x);
+            List<Spot> spots = new ArrayList<>();
+            for (int i = 0; i < DIR_SAMPLES; i++) {
+                double angle = baseAngle + ((double) i / (DIR_SAMPLES - 1) - 0.5D) * spread;
+                double cos = Math.cos(angle);
+                double sin = Math.sin(angle);
+                for (double radius : RADII) {
+                    BlockPos feet = Khragg.this.standableNear(level,
+                            Mth.floor(self.x + cos * radius),
+                            Mth.floor(self.y),
+                            Mth.floor(self.z + sin * radius));
+                    if (feet == null) {
+                        continue;
+                    }
+                    Vec3 pos = Vec3.atBottomCenterOf(feet);
+                    double score = scoreSpot(level, threat, others, pos, cos, sin, baseDir, mode);
+                    if (score > -50.0D) {
+                        spots.add(new Spot(pos, feet, score, null));
+                    }
+                }
+            }
+            spots.sort((a, b) -> Double.compare(b.score, a.score));
+            // 几何分只是初筛：能不能走到得寻路说了算 —— 从高到低最多试三个
+            for (int i = 0; i < Math.min(3, spots.size()); i++) {
+                Spot s = spots.get(i);
+                Path path = Khragg.this.getNavigation().createPath(s.feet, 0);
+                if (path != null) {
+                    return new Spot(s.pos, s.feet, s.score, path);
+                }
+            }
+            return null;
+        }
+
+        private double scoreSpot(ServerLevel level, LivingEntity threat, List<LivingEntity> others,
+                                 Vec3 pos, double cos, double sin, Vec3 baseDir, int mode) {
+            double dist = pos.distanceTo(threat.position());
+            double score;
+            if (mode == 0) {
+                // 逃：越远越好，但别逃出光柱射程
+                score = Math.min(dist, RING_FAR) * 1.6D;
+                if (dist < PANIC_RANGE + 2.0D) {
+                    score -= 40.0D;
+                }
+            } else if (mode == 1) {
+                // 绕圈：留在环带正中间最舒服
+                score = 10.0D - Math.abs(dist - RING_IDEAL) * 2.2D;
+            } else {
+                // 往回带：把距离压回环带，但别一头撞进贴身线
+                score = dist <= RING_FAR - 2.0D ? 6.0D : (RING_FAR - dist) * 1.5D;
+            }
+            if (dist > BEAM_RANGE - 4.0D) {
+                score -= 60.0D;
+            }
+            // 别的方向还有敌人：离它们都远一点
+            for (LivingEntity other : others) {
+                score += Math.min(8.0D, pos.distanceTo(other.position())) * 0.6D;
+            }
+            // 顺着基准方向加分；上一刻的方向也顺一手，别走两步就折返
+            Vec3 dir = new Vec3(cos, 0.0D, sin);
+            score += dir.dot(baseDir) * (mode == 1 ? 3.0D : 4.0D);
+            if (this.lastDir.lengthSqr() > 1.0E-4D) {
+                score += dir.dot(this.lastDir) * 1.5D;
+            }
+            BlockPos at = BlockPos.containing(pos);
+            // 开阔地优先、死角扣分；蓄力一结束还得有射界
+            score += Khragg.this.openSides(at) * 0.8D;
+            if (Khragg.this.hasClearShot(pos, threat)) {
+                score += 2.0D;
+            }
+            // 别离出生点越跑越远
+            if (Khragg.this.home != null
+                    && Khragg.this.home.distSqr(at) > 40.0D * 40.0D
+                    && Khragg.this.home.distSqr(at)
+                            > Khragg.this.home.distSqr(Khragg.this.blockPosition())) {
+                score -= 30.0D;
+            }
+            return score;
+        }
+    }
+
+    /**
+     * 光柱期「乘胜追击」（一阶段照射期 / 脑蚀照射窗口，判据见 {@link #firing}）。
+     *
+     * <p>光柱是自动锁敌的，但人要跑：玩家一转身就能跑出 24 格射程。这一段的职责只有
+     * 一个 —— <b>贴上去、把人留在光柱里</b>：
+     * <ul>
+     *   <li>追：{@code CHASE_SPEED}（在迅捷 II 之上再快一档）；</li>
+     *   <li>拉远（>6 格）就先摆 8 刻架势、再 ×2.2 突进 14 刻；</li>
+     *   <li>8 格开外连续 1.5 秒追不近 → <b>闪到身边</b>（末影粒子，6 秒一次）；</li>
+     *   <li>贴身就出剑（12 刻一刀，比原版快一半）。</li>
+     * </ul>
+     */
+    class PursuitGoal extends Goal {
+
+        private static final double CHASE_SPEED = 1.6D;
+        private static final double LUNGE_SPEED = 2.2D;
+        private static final int LUNGE_WINDUP = 8;
+        private static final int LUNGE_TICKS = 14;
+        private static final long LUNGE_COOLDOWN = 70L;
+        private static final long SWING_COOLDOWN = 12L;
+        private static final long BLINK_COOLDOWN = 120L;
+
+        private int windup;
+        private int lunge;
+        private int repath;
+        private long nextLunge;
+        private long nextSwing;
+        private long nextBlink;
+        private double lastDist = Double.MAX_VALUE;
+        private int lostTicks;
+
+        PursuitGoal() {
+            this.setFlags(EnumSet.of(Goal.Flag.MOVE, Goal.Flag.LOOK));
+        }
+
+        @Override
+        public boolean canUse() {
+            return Khragg.this.level() instanceof ServerLevel
+                    && firing(Khragg.this)
+                    && !HatAbilities.mustFlee(Khragg.this)
+                    && Khragg.this.threat() != null;
+        }
+
+        @Override
+        public boolean canContinueToUse() {
+            return firing(Khragg.this) && Khragg.this.threat() != null;
+        }
+
+        @Override
+        public boolean requiresUpdateEveryTick() {
+            return true;
+        }
+
+        @Override
+        public void start() {
+            this.windup = 0;
+            this.lunge = 0;
+            this.repath = 0;
+            this.lostTicks = 0;
+            this.nextLunge = Khragg.this.level().getGameTime() + 10L;
+            this.nextSwing = 0L;
+            this.lastDist = Double.MAX_VALUE;
+        }
+
+        @Override
+        public void stop() {
+            Khragg.this.getNavigation().setSpeedModifier(1.0D);
+        }
+
+        @Override
+        public void tick() {
+            LivingEntity threat = Khragg.this.threat();
+            if (threat == null || !(Khragg.this.level() instanceof ServerLevel level)) {
+                return;
+            }
+            long now = level.getGameTime();
+            Khragg.this.getLookControl().setLookAt(threat, 40.0F, 40.0F);
+            double dist = Khragg.this.distanceTo(threat);
+
+            // 突进：先摆架势（原地扬尘），再一路加速撞过去
+            if (this.windup > 0) {
+                this.windup--;
+                if (this.windup % 2 == 0) {
+                    level.sendParticles(ParticleTypes.CLOUD, Khragg.this.getX(),
+                            Khragg.this.getY() + 0.2D, Khragg.this.getZ(),
+                            4, 0.35D, 0.05D, 0.35D, 0.02D);
+                }
+                if (this.windup == 0) {
+                    level.playSound(null, Khragg.this.getX(), Khragg.this.getY(), Khragg.this.getZ(),
+                            SoundEvents.WARDEN_SONIC_CHARGE, SoundSource.HOSTILE, 0.6F, 1.4F);
+                    this.lunge = LUNGE_TICKS;
+                }
+                return;
+            }
+            if (this.lunge > 0) {
+                this.lunge--;
+                if (this.lunge % 3 == 0) {
+                    Khragg.this.getNavigation().moveTo(threat, LUNGE_SPEED);
+                }
+                level.sendParticles(ParticleTypes.CLOUD, Khragg.this.getX(),
+                        Khragg.this.getY() + 0.1D, Khragg.this.getZ(),
+                        3, 0.2D, 0.05D, 0.2D, 0.04D);
+            } else if (--this.repath <= 0) {
+                this.repath = 4;
+                Khragg.this.getNavigation().moveTo(threat, CHASE_SPEED);
+            }
+
+            // 出手：贴身就砍，比原版快一半
+            if (now >= this.nextSwing && Khragg.this.isWithinMeleeAttackRange(threat)
+                    && Khragg.this.getSensing().hasLineOfSight(threat)) {
+                this.nextSwing = now + SWING_COOLDOWN;
+                Khragg.this.swing(InteractionHand.MAIN_HAND);
+                Khragg.this.doHurtTarget(threat);
+            }
+
+            // 距离拉开了：蓄势突进
+            if (this.lunge <= 0 && dist > 6.0D && dist < BEAM_RANGE
+                    && now >= this.nextLunge && Khragg.this.onGround()) {
+                this.windup = LUNGE_WINDUP;
+                this.nextLunge = now + LUNGE_COOLDOWN;
+                Khragg.this.getNavigation().stop();
+                return;
+            }
+
+            // 追不上（8 格开外、连续 1.5 秒距离没缩短）：闪到身边，一刀劈下来
+            if (now % 10L == 0L) {
+                if (dist > 8.0D && dist >= this.lastDist - 0.5D) {
+                    if (++this.lostTicks >= 3 && now >= this.nextBlink) {
+                        this.lostTicks = 0;
+                        this.nextBlink = now + BLINK_COOLDOWN;
+                        if (Khragg.this.teleportNear(level, threat, 2.0D, 3.5D)) {
+                            this.nextSwing = now + 6L;   // 给人半拍反应
+                            this.repath = 0;
+                            this.lastDist = 3.0D;
+                        }
+                    }
+                } else {
+                    this.lostTicks = 0;
+                }
+                this.lastDist = dist;
+            }
+        }
+    }
+
+    /**
+     * 「最强的矛」第一式 · 突进（平时用；光柱期由 {@link PursuitGoal} 接管）：
+     * 距离拉开了先摆 0.6 秒架势，然后一路加速撞过去。
      * 走的是导航加速（不改动量），撞墙 / 撞岩浆都不会出事。
      */
     class DashGoal extends Goal {
 
         private int windup;
         private int lunge;
+
+        DashGoal() {
+            this.setFlags(EnumSet.of(Goal.Flag.MOVE));
+        }
 
         @Override
         public boolean canUse() {
@@ -706,7 +1231,8 @@ public class Khragg extends PathfinderMob {
                     || !(Khragg.this.level() instanceof ServerLevel level)) {
                 return false;
             }
-            if (level.getGameTime() < Khragg.this.nextDash || HatAbilities.mustFlee(Khragg.this)) {
+            if (level.getGameTime() < Khragg.this.nextDash
+                    || HatAbilities.mustFlee(Khragg.this) || firing(Khragg.this)) {
                 return false;
             }
             double distSq = Khragg.this.distanceToSqr(target);
@@ -775,6 +1301,10 @@ public class Khragg extends PathfinderMob {
         private static final double SWEEP_RADIUS = 4.5D;
 
         private boolean airborne;
+
+        SlamGoal() {
+            this.setFlags(EnumSet.of(Goal.Flag.MOVE, Goal.Flag.LOOK));
+        }
 
         @Override
         public boolean canUse() {
@@ -851,6 +1381,10 @@ public class Khragg extends PathfinderMob {
 
     /** 脱战后自己走回出生点。 */
     class ReturnHomeGoal extends Goal {
+
+        ReturnHomeGoal() {
+            this.setFlags(EnumSet.of(Goal.Flag.MOVE));
+        }
 
         @Override
         public boolean canUse() {
