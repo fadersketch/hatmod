@@ -100,6 +100,18 @@ public class Khragg extends PathfinderMob {
     /** 贴身线：威胁进了这个距离、或者刚挨了打，立刻爆发出逃。 */
     private static final double PANIC_RANGE = 6.0D;
 
+    // ---- 二阶段（脑蚀）专用：曲子没进照射窗口的那一大段只能躲 ----
+    /**
+     * 二阶段的风筝环带。比一阶段远得多：脑蚀的蓄力（不照射）段有 50 秒起步，
+     * 近战 / 远程都能从容贴上来，所以干脆拉到 20 格开外；光柱有 40 格，照得到。
+     */
+    private static final double BRAINROT_RING_IDEAL = 20.0D;
+    private static final double BRAINROT_RING_FAR = 26.0D;
+    /** 二阶段的「贴脸线」：10 格内就当成要挨打了，立刻跑跳 / 闪现拉开。 */
+    private static final double BRAINROT_PANIC_RANGE = 10.0D;
+    /** 二阶段允许拉开的最大距离：再远就快出 40 格光柱了。 */
+    private static final double BRAINROT_BEAM_LIMIT = 34.0D;
+
     /** 落点竖直搜索顺序：先原地、再上一步、再下 1~2 格（跳崖不做）。 */
     private static final int[] STEP_ORDER = {0, 1, -1, -2};
     /** 瞬移落点搜索范围更大：上 3、下 4 格。 */
@@ -584,6 +596,9 @@ public class Khragg extends PathfinderMob {
      */
     private boolean blinkAway(ServerLevel level, LivingEntity threat, long now) {
         Vec3 self = this.position();
+        // 二阶段光柱有 40 格：闪得比一阶段更远，别刚闪完又进近战距离
+        boolean brainrot = BrainrotCycle.isRunning(this);
+        double maxDist = brainrot ? BRAINROT_BEAM_LIMIT : BEAM_RANGE - 3.0D;
         Vec3 away = flat(threat.position().subtract(self));
         double baseAngle = away.lengthSqr() > 1.0E-4D
                 ? Math.atan2(away.z, away.x)
@@ -592,7 +607,8 @@ public class Khragg extends PathfinderMob {
         double bestScore = Double.NEGATIVE_INFINITY;
         for (int i = 0; i < 24; i++) {
             double angle = baseAngle + (this.random.nextDouble() - 0.5D) * Math.PI * 1.2D;
-            double radius = 7.0D + this.random.nextDouble() * 5.0D;
+            double radius = (brainrot ? 9.0D : 7.0D)
+                    + this.random.nextDouble() * (brainrot ? 6.0D : 5.0D);
             BlockPos feet = findLanding(level,
                     Mth.floor(self.x + Math.cos(angle) * radius),
                     Mth.floor(self.y),
@@ -601,7 +617,7 @@ public class Khragg extends PathfinderMob {
                 continue;
             }
             double dist = Vec3.atBottomCenterOf(feet).distanceTo(threat.position());
-            if (dist > BEAM_RANGE - 3.0D || dist <= self.distanceTo(threat.position())) {
+            if (dist > maxDist || dist <= self.distanceTo(threat.position())) {
                 continue;   // 只往更远、但还照得到的地方闪
             }
             double score = dist + this.openSides(feet) * 0.5D;
@@ -802,6 +818,9 @@ public class Khragg extends PathfinderMob {
         private static final double ESCAPE_SPEED = 1.5D;
         private static final double ORBIT_SPEED = 1.2D;
         private static final double CLOSE_SPEED = 1.35D;
+        /** 二阶段不照射的那一大段：跑得再快一档，不然长蓄力期一直在挨打。 */
+        private static final double BRAINROT_ESCAPE_SPEED = 1.7D;
+        private static final double BRAINROT_ORBIT_SPEED = 1.32D;
         /** 挨打后的「爆逃」持续刻。 */
         private static final long PANIC_TICKS = 24L;
         /** 闪现拉开的冷却。 */
@@ -857,7 +876,8 @@ public class Khragg extends PathfinderMob {
 
         /** 挨了一下（哪怕这一下被帽子的闪避免掉了）：立刻爆逃，并且换一边绕。 */
         void panic(long now) {
-            this.panicUntil = now + PANIC_TICKS;
+            // 二阶段挨一下要跑得更久：曲子没进照射窗口前，挨打就是白挨
+            this.panicUntil = now + (BrainrotCycle.isRunning(Khragg.this) ? 36L : PANIC_TICKS);
             this.nextThink = 0L;
             this.strafe = -this.strafe;
         }
@@ -880,6 +900,15 @@ public class Khragg extends PathfinderMob {
                 this.nextThink = now + (arrow != null ? 4L : now < this.panicUntil ? 3L : 8L);
                 think(level, threat, now, arrow);
             }
+            // 二阶段跑跳：一边跑一边跳 —— 近战得跟着起跳才够得着，箭也更容易从脚下滑过去。
+            // 踩着地、导航在走才跳；挨打后的爆逃段跳得更勤。
+            if (BrainrotCycle.isRunning(Khragg.this) && Khragg.this.onGround()
+                    && !Khragg.this.getNavigation().isDone()) {
+                long period = now < this.panicUntil ? 8L : 14L;
+                if (now % period == 0L) {
+                    Khragg.this.getJumpControl().jump();
+                }
+            }
             // 卡住检测（10 刻一量）：想走走不动就换边，贴身还卡住就闪现拉开
             if (now % 10L == 0L) {
                 double moved = Math.abs(Khragg.this.getX() - this.anchorX)
@@ -892,7 +921,9 @@ public class Khragg extends PathfinderMob {
                         this.strafe = -this.strafe;
                         this.nextThink = 0L;
                         Khragg.this.getNavigation().stop();
-                        if (Khragg.this.distanceTo(threat) < PANIC_RANGE + 2.0D
+                        double blinkRange = BrainrotCycle.isRunning(Khragg.this)
+                                ? BRAINROT_PANIC_RANGE + 2.0D : PANIC_RANGE + 2.0D;
+                        if (Khragg.this.distanceTo(threat) < blinkRange
                                 && now >= this.nextBlink && Khragg.this.blinkAway(level, threat, now)) {
                             this.nextBlink = now + BLINK_COOLDOWN;
                         }
@@ -924,6 +955,12 @@ public class Khragg extends PathfinderMob {
         private void think(ServerLevel level, LivingEntity threat, long now, @Nullable Vec3 arrow) {
             double dist = Khragg.this.distanceTo(threat);
             Vec3 self = Khragg.this.position();
+            // 二阶段（脑蚀非照射段）把整圈距离整体外推：环带 20 格、贴身线 10 格
+            boolean brainrot = BrainrotCycle.isRunning(Khragg.this);
+            double ringIdeal = brainrot ? BRAINROT_RING_IDEAL : RING_IDEAL;
+            double ringFar = brainrot ? BRAINROT_RING_FAR : RING_FAR;
+            double panicRange = brainrot ? BRAINROT_PANIC_RANGE : PANIC_RANGE;
+            double beamLimit = brainrot ? BRAINROT_BEAM_LIMIT : BEAM_RANGE - 4.0D;
             Vec3 toThreat = unit(flat(threat.position().subtract(self)));
             Vec3 away = toThreat.scale(-1.0D);
             int mode;
@@ -937,12 +974,12 @@ public class Khragg extends PathfinderMob {
                 }
                 baseDir = unit(side);
                 spread = 0.7D;
-                mode = dist < PANIC_RANGE ? 0 : 1;
-            } else if (now < this.panicUntil || dist < PANIC_RANGE) {
+                mode = dist < panicRange ? 0 : 1;
+            } else if (now < this.panicUntil || dist < panicRange) {
                 baseDir = away;
                 spread = 1.0D;
                 mode = 0;
-            } else if (dist > RING_FAR) {
+            } else if (dist > ringFar) {
                 baseDir = toThreat;
                 spread = 0.8D;
                 mode = 2;
@@ -962,19 +999,24 @@ public class Khragg extends PathfinderMob {
             }
             List<LivingEntity> others = new ArrayList<>();
             for (LivingEntity other : level.getEntitiesOfClass(LivingEntity.class,
-                    Khragg.this.getBoundingBox().inflate(14.0D),
+                    Khragg.this.getBoundingBox().inflate(brainrot ? 18.0D : 14.0D),
                     entity -> entity != threat && Khragg.this.hates(entity))) {
                 others.add(other);
             }
-            Spot spot = pickSpot(level, threat, others, baseDir, spread, mode);
+            Spot spot = pickSpot(level, threat, others, baseDir, spread, mode,
+                    ringIdeal, ringFar, panicRange, beamLimit);
             if (spot != null && spot.path != null) {
-                double speed = mode == 0 ? ESCAPE_SPEED : mode == 1 ? ORBIT_SPEED : CLOSE_SPEED;
+                double speed = mode == 0
+                        ? (brainrot ? BRAINROT_ESCAPE_SPEED : ESCAPE_SPEED)
+                        : mode == 1
+                                ? (brainrot ? BRAINROT_ORBIT_SPEED : ORBIT_SPEED)
+                                : CLOSE_SPEED;
                 Khragg.this.getNavigation().moveTo(spot.path, speed);
                 this.lastDir = unit(flat(spot.pos.subtract(self)));
                 return;
             }
             // 没路可走（被围死 / 三面是墙）：贴身就闪现拉开
-            if (dist < PANIC_RANGE + 2.0D && now >= this.nextBlink
+            if (dist < panicRange + 2.0D && now >= this.nextBlink
                     && Khragg.this.blinkAway(level, threat, now)) {
                 this.nextBlink = now + BLINK_COOLDOWN;
             }
@@ -982,7 +1024,8 @@ public class Khragg extends PathfinderMob {
 
         @Nullable
         private Spot pickSpot(ServerLevel level, LivingEntity threat, List<LivingEntity> others,
-                              Vec3 baseDir, double spread, int mode) {
+                              Vec3 baseDir, double spread, int mode,
+                              double ringIdeal, double ringFar, double panicRange, double beamLimit) {
             Vec3 self = Khragg.this.position();
             double baseAngle = Math.atan2(baseDir.z, baseDir.x);
             List<Spot> spots = new ArrayList<>();
@@ -999,7 +1042,8 @@ public class Khragg extends PathfinderMob {
                         continue;
                     }
                     Vec3 pos = Vec3.atBottomCenterOf(feet);
-                    double score = scoreSpot(level, threat, others, pos, cos, sin, baseDir, mode);
+                    double score = scoreSpot(level, threat, others, pos, cos, sin, baseDir, mode,
+                            ringIdeal, ringFar, panicRange, beamLimit);
                     if (score > -50.0D) {
                         spots.add(new Spot(pos, feet, score, null));
                     }
@@ -1018,23 +1062,24 @@ public class Khragg extends PathfinderMob {
         }
 
         private double scoreSpot(ServerLevel level, LivingEntity threat, List<LivingEntity> others,
-                                 Vec3 pos, double cos, double sin, Vec3 baseDir, int mode) {
+                                 Vec3 pos, double cos, double sin, Vec3 baseDir, int mode,
+                                 double ringIdeal, double ringFar, double panicRange, double beamLimit) {
             double dist = pos.distanceTo(threat.position());
             double score;
             if (mode == 0) {
                 // 逃：越远越好，但别逃出光柱射程
-                score = Math.min(dist, RING_FAR) * 1.6D;
-                if (dist < PANIC_RANGE + 2.0D) {
+                score = Math.min(dist, ringFar) * 1.6D;
+                if (dist < panicRange + 2.0D) {
                     score -= 40.0D;
                 }
             } else if (mode == 1) {
                 // 绕圈：留在环带正中间最舒服
-                score = 10.0D - Math.abs(dist - RING_IDEAL) * 2.2D;
+                score = 10.0D - Math.abs(dist - ringIdeal) * 2.2D;
             } else {
                 // 往回带：把距离压回环带，但别一头撞进贴身线
-                score = dist <= RING_FAR - 2.0D ? 6.0D : (RING_FAR - dist) * 1.5D;
+                score = dist <= ringFar - 2.0D ? 6.0D : (ringFar - dist) * 1.5D;
             }
-            if (dist > BEAM_RANGE - 4.0D) {
+            if (dist > beamLimit) {
                 score -= 60.0D;
             }
             // 别的方向还有敌人：离它们都远一点
