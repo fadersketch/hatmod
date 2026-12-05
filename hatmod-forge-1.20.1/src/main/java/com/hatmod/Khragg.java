@@ -131,6 +131,12 @@ public class Khragg extends PathfinderMob {
     /** 一次冲刺跳保持水平速度的刻数（约 0.45 秒）。 */
     private static final int LEAP_TICKS = 9;
 
+    /** 作战中的无限附魔金苹果：下一次允许开始吃的刻、最后一次真的挨打的刻。 */
+    private long nextAppleEat = -1L;
+    private long lastHurtAt = -1000L;
+    /** 原版吃一个附魔金苹果要 32 刻；两个之间再隔 18 刻，看起来就是「一直在吃」。 */
+    private static final long APPLE_COOLDOWN = 50L;
+
     // ---------------- AI 的状态（不存档的活数据） ----------------
 
     /** 出生点：脱战之后自己走回来，不然打完一架人就找不着了。 */
@@ -265,6 +271,8 @@ public class Khragg extends PathfinderMob {
         if (this.getTarget() != null && Teto.isBulletAngel(this.getTarget())) {
             this.setTarget(null);
         }
+        // 作战中的「吃不完的附魔金苹果」：副手常备，挨打就吃
+        this.tickGoldenApple(level);
         // 追击兜底：目标还在，但追不上（太远 / 原地打转）—— 重寻路，再不行闪过去。
         // 躲避期 / 光柱期各有自己的走位 Goal，这里只在「平时」生效（见 combatFallback）。
         if (target != null && now % 10L == 0L) {
@@ -348,7 +356,21 @@ public class Khragg extends PathfinderMob {
                 this.setTarget(attacker);
             }
         }
-        return super.hurt(source, amount);
+        boolean hurt = super.hurt(source, amount);
+        if (hurt && this.level() instanceof ServerLevel level) {
+            this.lastHurtAt = level.getGameTime();
+            // 挨打那一下如果没在吃、冷却也过了：立刻开始吃（不用等下一 tick 的常驻检查）
+            if (!this.isUsingItem() && level.getGameTime() >= this.nextAppleEat) {
+                if (!this.getOffhandItem().is(Items.ENCHANTED_GOLDEN_APPLE)) {
+                    this.setItemSlot(EquipmentSlot.OFFHAND,
+                            new ItemStack(Items.ENCHANTED_GOLDEN_APPLE));
+                    this.setDropChance(EquipmentSlot.OFFHAND, 0.0F);
+                }
+                this.startUsingItem(InteractionHand.OFF_HAND);
+                this.nextAppleEat = level.getGameTime() + APPLE_COOLDOWN;
+            }
+        }
+        return hurt;
     }
 
     /**
@@ -366,6 +388,43 @@ public class Khragg extends PathfinderMob {
         super.travel(input);
         if (this.leapTicks > 0) {
             this.leapTicks--;
+        }
+    }
+
+    /**
+     * 作战中的无限附魔金苹果：副手常备一个，吃掉了下一 tick 立刻补；受伤后不断吃。
+     *
+     * <p>走的是原版吃东西的流程（{@link #startUsingItem}，32 刻后
+     * {@code finishUsingItem}），所以吸收 IV / 生命恢复 II / 抗火 / 抗性都是金苹果
+     * 自己给的，不是每刻硬塞的药水效果；副手吃空就补，永远吃不完。
+     */
+    private void tickGoldenApple(ServerLevel level) {
+        long now = level.getGameTime();
+        boolean combat = this.getTarget() != null
+                || now - this.lastCombatTick <= 200L
+                || now - this.lastHurtAt <= 200L;
+        boolean holding = this.getOffhandItem().is(Items.ENCHANTED_GOLDEN_APPLE);
+        if (!combat) {
+            // 脱战收起来：副手空着也不影响主手的剑
+            if (holding && !this.isUsingItem()) {
+                this.setItemSlot(EquipmentSlot.OFFHAND, ItemStack.EMPTY);
+            }
+            return;
+        }
+        // 副手永远有一个：上一个吃掉了，这一 tick 立刻补上
+        if (!holding && !this.isUsingItem()) {
+            this.setItemSlot(EquipmentSlot.OFFHAND, new ItemStack(Items.ENCHANTED_GOLDEN_APPLE));
+            this.setDropChance(EquipmentSlot.OFFHAND, 0.0F);
+        }
+        if (this.isUsingItem()) {
+            return;
+        }
+        // 「受伤的时候不断吃」：5 秒内挨过打、或者血没满，就继续吃
+        boolean needs = now - this.lastHurtAt <= 100L || this.getHealth() < this.getMaxHealth();
+        if (needs && now >= this.nextAppleEat
+                && this.getOffhandItem().is(Items.ENCHANTED_GOLDEN_APPLE)) {
+            this.startUsingItem(InteractionHand.OFF_HAND);
+            this.nextAppleEat = now + APPLE_COOLDOWN;
         }
     }
 
