@@ -123,6 +123,14 @@ public class Khragg extends PathfinderMob {
     private boolean equipped;
     private boolean announced;
 
+    /** 二阶段冲刺跳：这一跳还剩几刻、往哪个水平方向跳（见 {@link #travel}）。 */
+    private int leapTicks;
+    private Vec3 leapDir = Vec3.ZERO;
+    /** 冲刺跳的水平速度（格/刻）：必须高于普通走位，跳出去才不会比走路慢。 */
+    private static final double LEAP_SPEED = 0.55D;
+    /** 一次冲刺跳保持水平速度的刻数（约 0.45 秒）。 */
+    private static final int LEAP_TICKS = 9;
+
     // ---------------- AI 的状态（不存档的活数据） ----------------
 
     /** 出生点：脱战之后自己走回来，不然打完一架人就找不着了。 */
@@ -304,6 +312,10 @@ public class Khragg extends PathfinderMob {
 
     @Override
     public boolean hurt(DamageSource source, float amount) {
+        // 同类之间不互相伤害：另一个 Khragg 的剑 / 光柱 / 弹射物（主人记着是他的）一律无效
+        if (source.getEntity() instanceof Khragg || source.getDirectEntity() instanceof Khragg) {
+            return false;
+        }
         // 枪弹天使打不动他：本体挥的、子弹 / 法术（弹射物记着主人）来的都免疫。
         // 和 Teto 同一条设定 —— 她的事玩家自己处理，谁也别替他挡枪，也别替她挨打。
         if (Teto.fromBulletAngel(source)) {
@@ -340,11 +352,32 @@ public class Khragg extends PathfinderMob {
     }
 
     /**
+     * 二阶段的「冲刺跳」：起跳后的这几刻把水平速度按住 —— 原版寻路在腾空时不再给
+     * 水平加速度，只按一下跳键反而比走路慢；这里直接维持 {@link #LEAP_SPEED}，
+     * 跳出去的那一段才真的比跑快。
+     */
+    @Override
+    public void travel(Vec3 input) {
+        if (this.leapTicks > 0) {
+            Vec3 dir = this.leapDir;
+            this.setDeltaMovement(dir.x * LEAP_SPEED, this.getDeltaMovement().y,
+                    dir.z * LEAP_SPEED);
+        }
+        super.travel(input);
+        if (this.leapTicks > 0) {
+            this.leapTicks--;
+        }
+    }
+
+    /**
      * 蓄力 / 待机段落只逃不打 —— 就算别的 Goal、别的模组硬把他拽到人脸上，也不出手。
      * 照射期（{@link HatAbilities#mustFlee} 为假）才正常挥剑。
      */
     @Override
     public boolean doHurtTarget(Entity target) {
+        if (target instanceof Khragg) {
+            return false;               // 同类之间不互相伤害
+        }
         if (HatAbilities.mustFlee(this)) {
             return false;
         }
@@ -490,6 +523,11 @@ public class Khragg extends PathfinderMob {
         // 30 秒的记忆会在光柱正亮着的时候把非玩家目标忘掉 —— 目标一丢，
         // 照射期就没人可追了（玩家目标走 angerTarget，不受这条影响）。
         LivingEntity current = this.getTarget();
+        if (current instanceof Khragg) {
+            // 同类永远不是目标（旧存档 / 别的模组硬塞进来的也在这里清掉）
+            this.setTarget(null);
+            current = null;
+        }
         if (current != null && current.isAlive() && !current.isRemoved()
                 && !(current instanceof Player) && this.hates(current)
                 && this.distanceToSqr(current) < 48.0D * 48.0D) {
@@ -500,7 +538,7 @@ public class Khragg extends PathfinderMob {
         for (Map.Entry<UUID, Long> entry : this.aggressors.entrySet()) {
             if (!(level.getEntity(entry.getKey()) instanceof LivingEntity candidate)
                     || !candidate.isAlive() || candidate.isRemoved()
-                    || Teto.isBulletAngel(candidate)) {
+                    || candidate instanceof Khragg || Teto.isBulletAngel(candidate)) {
                 continue;
             }
             if (candidate instanceof Player player && player.isSpectator()) {
@@ -710,7 +748,7 @@ public class Khragg extends PathfinderMob {
 
     /** 现在该不该打它：被我记过账的、正在激怒我的、帽子判定为敌的。 */
     private boolean hates(Entity entity) {
-        if (entity == this || Teto.isBulletAngel(entity)) {
+        if (entity == this || entity instanceof Khragg || Teto.isBulletAngel(entity)) {
             return false;
         }
         if (!(entity instanceof LivingEntity living) || !living.isAlive()) {
@@ -734,7 +772,8 @@ public class Khragg extends PathfinderMob {
     @Nullable
     private LivingEntity threat() {
         LivingEntity target = this.getTarget();
-        if (target != null && target.isAlive() && !target.isRemoved() && !Teto.isBulletAngel(target)) {
+        if (target != null && target.isAlive() && !target.isRemoved()
+                && !(target instanceof Khragg) && !Teto.isBulletAngel(target)) {
             return target;
         }
         return HatAbilities.findNearestEnemy(this);
@@ -901,12 +940,22 @@ public class Khragg extends PathfinderMob {
                 think(level, threat, now, arrow);
             }
             // 二阶段跑跳：一边跑一边跳 —— 近战得跟着起跳才够得着，箭也更容易从脚下滑过去。
-            // 踩着地、导航在走才跳；挨打后的爆逃段跳得更勤。
+            // 注意这里给的是「冲刺跳」而不是原版 jump()：寻路腾空后不再给水平加速度，
+            // 光按跳键反而比走路慢；冲刺跳由 travel() 把水平速度按住，跳出去更快。
             if (BrainrotCycle.isRunning(Khragg.this) && Khragg.this.onGround()
-                    && !Khragg.this.getNavigation().isDone()) {
-                long period = now < this.panicUntil ? 8L : 14L;
+                    && !Khragg.this.getNavigation().isDone()
+                    && Khragg.this.leapTicks <= 0) {
+                long period = now < this.panicUntil ? 10L : 16L;
                 if (now % period == 0L) {
-                    Khragg.this.getJumpControl().jump();
+                    Vec3 dir = this.lastDir.lengthSqr() > 1.0E-4D
+                            ? this.lastDir : unit(flat(Khragg.this.getDeltaMovement()));
+                    if (dir.lengthSqr() > 1.0E-4D) {
+                        Khragg.this.leapDir = dir;
+                        Khragg.this.leapTicks = LEAP_TICKS;
+                        Khragg.this.setDeltaMovement(dir.x * LEAP_SPEED, 0.42D,
+                                dir.z * LEAP_SPEED);
+                        Khragg.this.hurtMarked = true;
+                    }
                 }
             }
             // 卡住检测（10 刻一量）：想走走不动就换边，贴身还卡住就闪现拉开

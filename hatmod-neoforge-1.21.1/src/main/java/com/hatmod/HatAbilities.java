@@ -3346,6 +3346,10 @@ public final class HatAbilities {
         if (isPeacefulStellarWitch(entity)) {
             return false;
         }
+        // 同类永远不算敌人：连「它打过我」的兜底也不能把另一个 Khragg 拉进来
+        if (wearer instanceof Khragg && entity instanceof Khragg) {
+            return false;
+        }
         if (wearer instanceof Khragg khragg && khragg.isAngryAt(entity)) {
             return true;
         }
@@ -3404,6 +3408,10 @@ public final class HatAbilities {
      */
     public static boolean isFriendlyTo(LivingEntity wearer, Entity entity) {
         if (entity == wearer) {
+            return true;
+        }
+        // 同类（Khragg）之间永远友方：不互相索敌、不互相挂 debuff、光柱也不打
+        if (wearer instanceof Khragg && entity instanceof Khragg) {
             return true;
         }
         // 「脑蚀」负面效果爆出来的史莱姆/蠹虫，一进世界就记在主人名下
