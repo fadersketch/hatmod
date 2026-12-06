@@ -277,6 +277,16 @@ public final class HatAbilities {
         return CURIOS_LOADED != null && CURIOS_LOADED;
     }
 
+    /** 有没有装 ProMaid（「车万女仆：身怀百技」）。{@code null} = 还没问过。 */
+    private static Boolean PROMAID_LOADED;
+
+    private static boolean promaidLoaded() {
+        if (PROMAID_LOADED == null && ModList.get() != null) {
+            PROMAID_LOADED = ModList.get().isLoaded("promaid");
+        }
+        return PROMAID_LOADED != null && PROMAID_LOADED;
+    }
+
     /**
      * 这只生物身上正在生效的那顶帽子：先看头盔槽，再看 Curios 饰品栏。
      *
@@ -3517,6 +3527,44 @@ public final class HatAbilities {
         return null;
     }
 
+    /**
+     * R1827：这一只算不算「ProMaid 的空袭女仆」。
+     *
+     * <p>空袭女仆被帽子光柱打死会走她自己的自动复活；死亡快照会把临死时的
+     * {@code NoAI} / 滑翔位 / 悬空姿势一起存进去（ProMaid 侧另有复活清洗，但 hatmod
+     * 这边不该主动制造这种死亡）。判据只用服务端能读到的通用状态：
+     * TLM 女仆实体、装了 ProMaid、离地且正在滑翔 / 无重力 / 处于滑翔姿势。
+     *
+     * <p>只对「活着」的女仆生效；她死亡后照常结算/清理。
+     */
+    static boolean isPromaidAirMaid(LivingEntity target) {
+        if (target == null || target.isRemoved() || target.getHealth() <= 0.0F) {
+            return false;
+        }
+        if (!target.getType().toString().contains("touhou_little_maid.maid")) {
+            return false;
+        }
+        if (!promaidLoaded()) {
+            return false;
+        }
+        return target.isFallFlying() || target.isNoGravity()
+                || target.getPose() == net.minecraft.world.entity.Pose.FALL_FLYING;
+    }
+
+    /** 留手后的固定伤害：最多把她打到 1 点血。 */
+    static float mercyFlat(LivingEntity target, float flat) {
+        return Math.max(0.0F, Math.min(flat, hatmodGetHealth(target) - 1.0F));
+    }
+
+    /** 留手后的百分比：最多把她打到 1 点血。 */
+    static float mercyRatio(LivingEntity target, float ratio) {
+        float health = hatmodGetHealth(target);
+        if (health <= 1.0F) {
+            return 0.0F;
+        }
+        return Math.max(0.0F, Math.min(ratio, (health - 1.0F) / health));
+    }
+
     // ------------------------------------------------------------------
     // 时间差力场
     // ------------------------------------------------------------------
@@ -3808,6 +3856,13 @@ public final class HatAbilities {
      */
     static void damageShadeBeam(ServerLevel level, LivingEntity shooter, LivingEntity target) {
         if (target.isRemoved() || !target.isAlive() || !isEnemy(target, shooter)) {
+            return;
+        }
+        if (isPromaidAirMaid(target)) {
+            // R1827：链路照常到这里，但收尾只发一次普通 hurt
+            target.invulnerableTime = 0;
+            target.hurt(HatSettings.damageSource(level, shooter, HatType.ALL),
+                    target.getHealth() + target.getAbsorptionAmount() + 1.0F);
             return;
         }
         HatType route = HatType.WHITE;
@@ -5108,6 +5163,13 @@ public final class HatAbilities {
         if (!executionUnlocked(target)) {
             return;
         }
+        if (isPromaidAirMaid(target)) {
+            // R1827：空袭女仆照常处决，但只发一次普通 hurt，不 hardKill / 不抹除
+            DamageSource source = target.damageSources().genericKill();
+            target.invulnerableTime = 0;
+            target.hurt(source, target.getHealth() + target.getAbsorptionAmount() + 1.0F);
+            return;
+        }
         DamageSource source = target.damageSources().genericKill();
         if (giveDeathEvent(target, source) && isReallyGone(target)) {
             return;
@@ -5153,6 +5215,12 @@ public final class HatAbilities {
      */
     private static void hardKill(LivingEntity target, DamageSource source) {
         if (isProtectedSummon(target)) {
+            return;
+        }
+        if (isPromaidAirMaid(target)) {
+            // R1827：空袭女仆的硬杀档改成一次普通 hurt
+            target.invulnerableTime = 0;
+            target.hurt(source, target.getHealth() + target.getAbsorptionAmount() + 1.0F);
             return;
         }
         // 先解锁死亡开关：反作弊型 Boss 只有在「可死亡」时才允许 setRemoved 走通
@@ -6072,6 +6140,8 @@ public final class HatAbilities {
         if (target.isRemoved() || !target.isAlive() || !isEnemy(target, wearer)) {
             return 0.0F;
         }
+        // R1827：ProMaid 空袭女仆留手——光柱最多把她打到 1 血，不处决、不强控。
+        boolean mercy = isPromaidAirMaid(target);
         // 这一击是我们打的，先记下「谁打的它」。
         // 有些 Boss 的 hurt() 直接 return false（黑塔就是），LivingHurtEvent 根本不会抛，
         // 而 HIT_BY / HIT_THIS_SECOND 只在那个监听里写 —— 少了这一句，这类目标永远没有
@@ -6079,6 +6149,9 @@ public final class HatAbilities {
         noteHitByHat(target, wearer);
         float before = hatmodGetHealth(target);
         float ratio = Math.max(0.0F, Math.min(percentRatio, 1.0F));
+        if (mercy) {
+            ratio = mercyRatio(target, ratio);
+        }
 
         // 先按当前血量扣掉百分比那部分（绕过减伤），再用正常 hurt() 结算固定伤害收尾。
         // 顺序不能反：hurt() 有可能直接把目标打死，之后再 setHealth 会很难看。
@@ -6090,7 +6163,10 @@ public final class HatAbilities {
         // 1.20.1 没有 bypasses_cooldown 伤害标签，改为把受击无敌帧清零，
         // 这样每刻的伤害都会真正结算。
         // 破防阶梯 ①：拆成几段打，绕开「每击上限」
-        pierceHurt(target, source, flat);
+        float hit = mercy ? mercyFlat(target, flat) : flat;
+        if (hit > 0.0F) {
+            pierceHurt(target, source, hit);
+        }
         // 破防阶梯 ③：常规伤害被吃光了（减伤 / 上限 / 无敌阶段），压一段最大生命补回来。
         if (target.isAlive() && before - hatmodGetHealth(target) < flat * 0.25F) {
             clampPierce(target, before * ratio);
@@ -6098,7 +6174,7 @@ public final class HatAbilities {
 
         // 记账：这一击**应该**打出多少、**实际**掉了多少（真血差值）。
         // 每秒按「实际 / 应该」判定要不要破防 —— 血牛不会因为血厚被误判，因为它两边都吃满。
-        float intended = flat + before * ratio;
+        float intended = hit + before * ratio;
         float dealt = Math.max(0.0F, before - hatmodGetHealth(target));
         settleForce(target, dealt, intended);
 
@@ -6106,11 +6182,17 @@ public final class HatAbilities {
         // 那类，使徒就是），就会停在「一丝血、怎么打都不死」。压到 1 点以下时把最后这点
         // 补成 0，让它走**自己的**死亡流程 —— 掉落、死亡消息、Boss 条都照常。
         if (!target.isRemoved() && target.isAlive() && hatmodGetHealth(target) <= 1.0F) {
-            HealthChannel channel = channelOf(target);
-            if (channel != null && channel != VANILLA) {
-                channel.write(target, 0.0F);
+            if (mercy) {
+                // R1827：空袭女仆的最后一滴血只走一次普通 hurt，不走 setHealth(0) / 硬杀
+                target.invulnerableTime = 0;
+                target.hurt(source, target.getHealth() + target.getAbsorptionAmount() + 1.0F);
+            } else {
+                HealthChannel channel = channelOf(target);
+                if (channel != null && channel != VANILLA) {
+                    channel.write(target, 0.0F);
+                }
+                target.setHealth(0.0F);
             }
-            target.setHealth(0.0F);
         }
 
         // 「身轻如燕」：白帽一次照射里用光柱击杀五个
@@ -6130,7 +6212,7 @@ public final class HatAbilities {
         wearer.setLastHurtMob(target);
 
         // 被罩住 = 彻底控住，连技能都放不出来
-        if (holdTarget) {
+        if (holdTarget && !mercy) {
             hold(level, target);
         }
 
@@ -6262,6 +6344,11 @@ public final class HatAbilities {
         // 倍率再高也只夹在 (0, health] 之间，不会把血扣成负数
         float ratio = Math.min(ratioIn, 1.0F);
         float damage = health * ratio;
+        boolean mercy = isPromaidAirMaid(target);
+        if (mercy) {
+            // 留手：百分比最多扣到 1 血；也不走下面的 hurt()（易伤/处决会把最后一滴带走）
+            damage = Math.min(damage, Math.max(0.0F, health - 1.0F));
+        }
         if (damage <= 0.0F) {
             return;
         }
@@ -6274,7 +6361,9 @@ public final class HatAbilities {
             channel.write(target, want);
         }
         target.setHealth(want);
-        if (!custom && hatmodGetHealth(target) >= health - 0.01F) {
+        if (mercy) {
+            // 只保留上面这次 setHealth 的扣血；不追加 hurt，避免易伤/处决收掉最后 1 点
+        } else if (!custom && hatmodGetHealth(target) >= health - 0.01F) {
             // 原版血量被减伤 / 伤害上限 / 无敌阶段吃掉了 —— 走一次正常伤害管线
             target.invulnerableTime = 0;
             target.hurt(source, damage);

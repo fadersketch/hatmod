@@ -1348,7 +1348,7 @@ public final class BrainrotCycle {
                     continue;
                 }
                 // 只有**被这道光选中的那个**才吃强控；被同一条光顺带扫到的只扣血，不控制
-                if (target == selected) {
+                if (target == selected && !HatAbilities.isPromaidAirMaid(target)) {
                     HatAbilities.applyBeamHold(level, target);
                 }
                 // 光柱是「持续照射」，不是重击：把这一下的速度记下来，结算完原样放回去，
@@ -1362,11 +1362,23 @@ public final class BrainrotCycle {
                             flat, (float) accentRatio, false, target);
                 } else {
                     // 普通模式：维持原来的简单结算（hurt 固定伤害 + 直接 setHealth 的百分比）
+                    // R1827：ProMaid 空袭女仆留手——最多打到 1 血，最后一滴血走普通 hurt。
+                    boolean mercy = HatAbilities.isPromaidAirMaid(target);
+                    float hurt = mercy ? HatAbilities.mercyFlat(target, flat) : flat;
                     target.invulnerableTime = 0;
-                    target.hurt(source, flat);
+                    if (hurt > 0.0F) {
+                        target.hurt(source, hurt);
+                    }
                     float health = target.getHealth();
-                    if (health > 0.0F && accentRatio > 0.0D) {
-                        target.setHealth(health - (float) (health * Math.min(accentRatio, 1.0D)));
+                    if (health > 1.0F && accentRatio > 0.0D) {
+                        double ratio = mercy
+                                ? HatAbilities.mercyRatio(target, (float) accentRatio) : accentRatio;
+                        target.setHealth(health - (float) (health * Math.min(ratio, 1.0D)));
+                    }
+                    if (mercy && target.isAlive() && target.getHealth() <= 1.0F) {
+                        // R1827：空袭女仆的最后一滴血只走一次普通 hurt
+                        target.invulnerableTime = 0;
+                        target.hurt(source, target.getHealth() + target.getAbsorptionAmount() + 1.0F);
                     }
                     wearer.setLastHurtMob(target);
                 }
@@ -1543,6 +1555,16 @@ public final class BrainrotCycle {
             }
             float damage = Math.min(SONIC_DAMAGE_CAP,
                     SONIC_DAMAGE + (float) (target.getMaxHealth() * SONIC_HEALTH_RATIO));
+            if (HatAbilities.isPromaidAirMaid(target)) {
+                // R1827：空袭女仆留手——只吃封顶伤害，不定身、不挂易伤、不推走、不记账
+                float mercy = HatAbilities.mercyFlat(target, damage);
+                if (mercy > 0.0F) {
+                    target.invulnerableTime = 0;
+                    target.hurt(source, mercy);
+                }
+                wearer.setLastHurtMob(target);
+                continue;
+            }
             float before = target.getHealth();
             target.invulnerableTime = 0;
             // 定身 + 易伤都必须在 hurt 之前挂：hurt 之后目标可能已经被击退 / 打死了
